@@ -1,8 +1,9 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
-using System.IO;
 using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -19,9 +20,11 @@ public class FileWatcher : BackgroundService
     private readonly bool _includeSubdirectories;
     private readonly int _fileWriteDelayMs;
     private FileSystemWatcher? _watcher;
+    private readonly object _watcherLock = new();
     private readonly Dictionary<string, DateTime> _pendingFiles = new();
     private readonly Dictionary<string, (int retryCount, DateTime lastAttempt)> _retryAttempts = new();
     private readonly Timer _processingTimer;
+    private volatile bool _isStopping;
 
     public FileWatcher(
         ILogger<FileWatcher> logger,
@@ -42,24 +45,50 @@ public class FileWatcher : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        const int maxInitRetries = 10;
+        const int initRetryDelayMs = 5000;
+
         try
         {
-            if (!Directory.Exists(_watchPath))
+            for (int attempt = 1; attempt <= maxInitRetries; attempt++)
             {
-                _logger.LogWarning("Watch directory does not exist: {WatchPath}. Creating it.", _watchPath);
-                Directory.CreateDirectory(_watchPath);
+                try
+                {
+                    if (!Directory.Exists(_watchPath))
+                    {
+                        _logger.LogWarning("Watch directory does not exist: {WatchPath}. Creating it.", _watchPath);
+                        Directory.CreateDirectory(_watchPath);
+                    }
+
+                    InitializeFileWatcher();
+
+                    _logger.LogInformation("File watcher started. Monitoring: {WatchPath}, IncludeSubdirs: {IncludeSubdirs}",
+                        _watchPath, _includeSubdirectories);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Initialization attempt {Attempt}/{Max} failed for watch path {WatchPath}",
+                        attempt, maxInitRetries, _watchPath);
+                    if (attempt == maxInitRetries)
+                    {
+                        _logger.LogError(ex, "All initialization attempts failed. Service will exit.");
+                        throw;
+                    }
+                    _logger.LogInformation("Retrying in {DelayMs}ms...", initRetryDelayMs);
+                    await Task.Delay(initRetryDelayMs, stoppingToken);
+                }
             }
-
-            InitializeFileWatcher();
-
-            _logger.LogInformation("File watcher started. Monitoring: {WatchPath}, IncludeSubdirs: {IncludeSubdirs}",
-                _watchPath, _includeSubdirectories);
 
             // Keep the service running
             while (!stoppingToken.IsCancellationRequested)
             {
                 await Task.Delay(1000, stoppingToken);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogInformation("File watcher is stopping");
         }
         catch (Exception ex)
         {
@@ -68,12 +97,25 @@ public class FileWatcher : BackgroundService
         }
         finally
         {
-            _watcher?.Dispose();
+            _isStopping = true;
+            lock (_watcherLock)
+            {
+                _watcher?.Dispose();
+                _watcher = null;
+            }
             await _processingTimer.DisposeAsync();
         }
     }
 
     private void InitializeFileWatcher()
+    {
+        lock (_watcherLock)
+        {
+            InitializeFileWatcherCore();
+        }
+    }
+
+    private void InitializeFileWatcherCore()
     {
         _watcher = new FileSystemWatcher(_watchPath)
         {
@@ -89,23 +131,55 @@ public class FileWatcher : BackgroundService
 
     private void OnFileCreated(object sender, FileSystemEventArgs e)
     {
-        _logger.LogDebug("File created: {FilePath}", e.FullPath);
-        AddOrUpdatePendingFile(e.FullPath);
+        try
+        {
+            _logger.LogDebug("File created: {FilePath}", e.FullPath);
+            AddOrUpdatePendingFile(e.FullPath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error handling file created event for {FilePath}", e.FullPath);
+        }
     }
 
     private void OnFileChanged(object sender, FileSystemEventArgs e)
     {
-        // Only process if it's a file (not directory) and not a temporary file
-        if (File.Exists(e.FullPath) && !IsTemporaryFile(e.FullPath))
+        try
         {
-            _logger.LogDebug("File changed: {FilePath}", e.FullPath);
-            AddOrUpdatePendingFile(e.FullPath);
+            // Only process if it's a file (not directory) and not a temporary file
+            if (File.Exists(e.FullPath) && !IsTemporaryFile(e.FullPath))
+            {
+                _logger.LogDebug("File changed: {FilePath}", e.FullPath);
+                AddOrUpdatePendingFile(e.FullPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error handling file changed event for {FilePath}", e.FullPath);
         }
     }
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
-        _logger.LogError(e.GetException(), "FileSystemWatcher error occurred");
+        _logger.LogError(e.GetException(), "FileSystemWatcher error occurred - watcher may stop raising events (e.g. buffer overflow). Re-initializing...");
+        if (!_isStopping)
+        {
+            try
+            {
+                lock (_watcherLock)
+                {
+                    if (_isStopping) return;
+                    _watcher?.Dispose();
+                    _watcher = null;
+                    InitializeFileWatcherCore();
+                }
+                _logger.LogInformation("FileSystemWatcher re-initialized successfully after error");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to re-initialize FileSystemWatcher after error. Will retry on next error.");
+            }
+        }
     }
 
     private void AddOrUpdatePendingFile(string filePath)
@@ -117,6 +191,18 @@ public class FileWatcher : BackgroundService
     }
 
     private void ProcessPendingFiles(object? state)
+    {
+        try
+        {
+            ProcessPendingFilesCore();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error in ProcessPendingFiles - will continue on next timer tick");
+        }
+    }
+
+    private void ProcessPendingFilesCore()
     {
         var filesToProcess = new List<string>();
 
@@ -229,11 +315,39 @@ public class FileWatcher : BackgroundService
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to process file: {FilePath}", filePath);
-            // Clear retry attempts on permanent errors
-            lock (_retryAttempts)
+            // Retry transient errors (network, HTTP, timeout) - same logic as IOException
+            var isTransient = ex is HttpRequestException or TaskCanceledException or TimeoutException
+                || ex.InnerException is System.Net.Sockets.SocketException;
+
+            if (isTransient)
             {
-                _retryAttempts.Remove(filePath);
+                lock (_retryAttempts)
+                {
+                    var (retryCount, lastAttempt) = _retryAttempts.GetValueOrDefault(filePath, (0, DateTime.MinValue));
+                    retryCount++;
+                    _retryAttempts[filePath] = (retryCount, DateTime.UtcNow);
+
+                    if (retryCount >= maxRetryAttempts)
+                    {
+                        _logger.LogError(ex, "Upload failed after {MaxRetries} attempts, giving up: {FilePath}",
+                            maxRetryAttempts, filePath);
+                        _retryAttempts.Remove(filePath);
+                        return;
+                    }
+
+                    var backoffSeconds = Math.Min(Math.Pow(2, retryCount), 300);
+                    _logger.LogWarning(ex, "Transient upload failure, will retry in {BackoffSeconds}s (attempt {Attempt}/{Max}): {FilePath}",
+                        backoffSeconds, retryCount, maxRetryAttempts, filePath);
+                }
+                AddOrUpdatePendingFile(filePath);
+            }
+            else
+            {
+                _logger.LogError(ex, "Failed to process file (permanent error, not retrying): {FilePath}", filePath);
+                lock (_retryAttempts)
+                {
+                    _retryAttempts.Remove(filePath);
+                }
             }
         }
     }
