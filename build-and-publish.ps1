@@ -52,8 +52,11 @@ if (Test-Path $publishPath) {
         Write-Host "Size: $([math]::Round($fileInfo.Length / 1MB, 2)) MB" -ForegroundColor Cyan
         Write-Host ""
         Write-Host "Next steps:" -ForegroundColor Yellow
-        Write-Host "1. Update appsettings.json if needed (in publish directory)"
-        Write-Host "2. Run install-service.ps1 as Administrator to install and start the service"
+        Write-Host "1. Copy ETCStorageHelper.dll into the publish directory if it is not already there"
+        Write-Host "2. Update appsettings.json in the publish directory (ClientSecret, Application Insights connection string)"
+        Write-Host "   When upgrading, do not overwrite a working appsettings.json — merge new keys only"
+        Write-Host "3. Run install-service.ps1 as Administrator (or install-service.ps1 -Upgrade)"
+        Write-Host "4. See docs/operations.md for App Insights, alerts, and secret rotation"
     } else {
         Write-Host "Publish completed but executable not found at expected location!" -ForegroundColor Red
         exit 1

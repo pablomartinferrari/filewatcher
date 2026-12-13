@@ -6,19 +6,31 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UserSecretsId>dotnet-FileWatcherService-9fcb2c39-bb1f-4062-8594-4590de0d823f</UserSecretsId>
     <OutputType>Exe</OutputType>
-    <PublishSingleFile>true</PublishSingleFile>
-    <SelfContained>true</SelfContained>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AppConfig>App.config</AppConfig>
+    <EtcHelperHint>$(MSBuildThisFileDirectory)..\..\etc-virtual-drive-net10\src\ETCStorageHelper\bin\Release\net10.0\publish\ETCStorageHelper.dll</EtcHelperHint>
+    <EtcHelperLocal>$(MSBuildThisFileDirectory)lib\ETCStorageHelper.dll</EtcHelperLocal>
+    <EtcHelperPath Condition="Exists('$(EtcHelperHint)')">$(EtcHelperHint)</EtcHelperPath>
+    <EtcHelperPath Condition="'$(EtcHelperPath)' == '' and Exists('$(EtcHelperLocal)')">$(EtcHelperLocal)</EtcHelperPath>
+    <UseEtcHelperStub Condition="'$(EtcHelperPath)' == ''">true</UseEtcHelperStub>
   </PropertyGroup>
 
-
   <ItemGroup>
+    <PackageReference Include="Azure.Monitor.OpenTelemetry.Exporter" Version="1.6.0" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.1" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="10.0.1" />
     <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.1" />
+    <PackageReference Include="OpenTelemetry.Api" Version="1.15.3" />
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.15.3" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Http" Version="1.15.0" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.15.0" />
     <PackageReference Include="System.Configuration.ConfigurationManager" Version="10.0.0" />
   </ItemGroup>
+
+  <Target Name="WarnEtcHelperStub" BeforeTargets="Build" Condition="'$(UseEtcHelperStub)' == 'true'">
+    <Warning Text="Building against the ETCStorageHelper stub. Copy the real ETCStorageHelper.dll next to the published executable before installing on the file server." />
+  </Target>
 
   <ItemGroup>
     <Content Include="appsettings.json">
@@ -26,10 +38,15 @@
     </Content>
   </ItemGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(UseEtcHelperStub)' != 'true'">
     <Reference Include="ETCStorageHelper">
-      <HintPath>..\..\etc-virtual-drive-net10\src\ETCStorageHelper\bin\Release\net10.0\publish\ETCStorageHelper.dll</HintPath>
+      <HintPath>$(EtcHelperPath)</HintPath>
+      <Private>true</Private>
     </Reference>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(UseEtcHelperStub)' == 'true'">
+    <ProjectReference Include="..\stubs\ETCStorageHelper\ETCStorageHelper.csproj" />
   </ItemGroup>
 
 </Project>

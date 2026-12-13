@@ -1,28 +1,28 @@
-using System;
-using System.IO;
-using System.Threading;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Configuration;
 using ETCStorageHelper;
 using ETCStorageHelper.Logging;
+using Microsoft.Extensions.Logging;
 
 namespace FileWatcherService;
 
 /// <summary>
-/// SharePoint uploader implementation using ETCStorageHelper library
+/// SharePoint uploader implementation using ETCStorageHelper library (Microsoft Graph, app-only).
 /// </summary>
 public class ETCStorageHelperUploadService : ISharePointUploader
 {
     private readonly ILogger<ETCStorageHelperUploadService> _logger;
+    private readonly GraphSharePointClient _graph;
     private readonly SharePointSite _site;
     private readonly string _watchPath;
+    private readonly TimeSpan _uploadTimeout;
 
-    public ETCStorageHelperUploadService(ILogger<ETCStorageHelperUploadService> logger, IConfiguration configuration)
+    public ETCStorageHelperUploadService(
+        ILogger<ETCStorageHelperUploadService> logger,
+        IConfiguration configuration,
+        GraphSharePointClient graph)
     {
         _logger = logger;
+        _graph = graph;
 
-        // Read configuration from appsettings.json and create SharePointSite manually
-        // This ensures we can use IConfiguration while still setting up compliance logging
         try
         {
             var tenantId = configuration.GetValue<string>("SharePoint:TenantId");
@@ -30,7 +30,9 @@ public class ETCStorageHelperUploadService : ISharePointUploader
             var clientSecret = configuration.GetValue<string>("SharePoint:ClientSecret");
             var siteUrl = configuration.GetValue<string>("SharePoint:SiteUrl");
             var libraryName = configuration.GetValue<string>("SharePoint:LibraryName") ?? "Documents";
-            _watchPath = configuration.GetValue<string>("FileWatcher:WatchPath");
+            _watchPath = configuration.GetValue<string>("FileWatcher:WatchPath")
+                ?? throw new InvalidOperationException("FileWatcher:WatchPath configuration is required");
+            _uploadTimeout = TimeSpan.FromMinutes(Math.Max(1, configuration.GetValue("FileWatcher:UploadTimeoutMinutes", 5)));
 
             if (string.IsNullOrEmpty(tenantId) || string.IsNullOrEmpty(clientId) ||
                 string.IsNullOrEmpty(clientSecret) || string.IsNullOrEmpty(siteUrl))
@@ -38,12 +40,6 @@ public class ETCStorageHelperUploadService : ISharePointUploader
                 throw new InvalidOperationException("Missing required SharePoint configuration: TenantId, ClientId, ClientSecret, or SiteUrl");
             }
 
-            if (string.IsNullOrEmpty(_watchPath))
-            {
-                throw new InvalidOperationException("FileWatcher:WatchPath configuration is required");
-            }
-
-            // Create SharePoint site configuration manually
             _site = new SharePointSite(
                 name: "DataSync",
                 tenantId: tenantId,
@@ -53,25 +49,20 @@ public class ETCStorageHelperUploadService : ISharePointUploader
                 libraryName: libraryName
             );
 
-            // Set required user info for audit logging (MANDATORY for compliance)
             _site.UserId = Environment.UserName;
             _site.UserName = Environment.UserName;
             _site.ApplicationName = "Data Sync Service";
 
-            // MANDATORY: Set up logging (required by ETCStorageHelper library)
-            // Use DebugLogger to output to console for now (satisfies the logging requirement)
             var etcLogger = new DebugLogger();
             var loggerProperty = typeof(SharePointSite).GetProperty("Logger",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
             loggerProperty?.SetValue(_site, etcLogger);
 
-            // Register the site with ETCStorageHelper
             ETCFile.RegisterSite(_site);
 
             _logger.LogInformation("ETCStorageHelper uploader initialized with compliance logging");
             _logger.LogInformation("Site URL: {SiteUrl}", _site.SiteUrl);
             _logger.LogInformation("Library: {LibraryName}", _site.LibraryName);
-            _logger.LogInformation("Logger configured for audit compliance (SharePointListLogger)");
         }
         catch (Exception ex)
         {
@@ -80,72 +71,94 @@ public class ETCStorageHelperUploadService : ISharePointUploader
         }
     }
 
-    public async Task UploadAsync(string localFilePath)
+    public Task UploadAsync(string localFilePath) => UploadAsync(localFilePath, CancellationToken.None);
+
+    public async Task UploadAsync(string localFilePath, CancellationToken cancellationToken)
     {
         if (!File.Exists(localFilePath))
         {
             throw new FileNotFoundException($"File to upload does not exist: {localFilePath}");
         }
 
-        string sharePointPath = string.Empty;
+        var sharePointPath = SharePointPathMapper.GetSharePointPath(_watchPath, localFilePath);
         try
         {
-            // Calculate the relative path from the watch directory to maintain folder structure
-            var relativePath = Path.GetRelativePath(_watchPath, localFilePath);
-            // Include the watch folder name in the path
-            var watchFolderName = Path.GetFileName(_watchPath.TrimEnd(Path.DirectorySeparatorChar));
-            var fullRelativePath = Path.Combine(watchFolderName, relativePath);
-            // Convert backslashes to forward slashes for SharePoint
-            sharePointPath = fullRelativePath.Replace('\\', '/');
-
             _logger.LogInformation("Starting upload of file: {FilePath}", localFilePath);
             _logger.LogInformation("SharePoint path: {SharePointPath}", sharePointPath);
 
-            // Read the file content
-            var fileContent = await File.ReadAllBytesAsync(localFilePath);
+            var fileContent = await File.ReadAllBytesAsync(localFilePath, cancellationToken);
 
-            // Use ETCFileAsync for non-blocking upload (returns immediately, uploads in background)
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Exception? uploadError = null;
+
             var handle = ETCFileAsync.WriteAllBytesAsync(
-                path: sharePointPath, // Upload with folder structure preserved
+                path: sharePointPath,
                 data: fileContent,
                 site: _site,
-                onSuccess: (path) => {
+                onSuccess: path =>
+                {
                     _logger.LogInformation("Successfully uploaded file: {SharePointPath} ({Size} bytes)",
                         path, fileContent.Length);
+                    completion.TrySetResult();
                 },
-                onError: (path, ex) => {
+                onError: (path, ex) =>
+                {
+                    uploadError = ex;
                     _logger.LogError(ex, "Failed to upload file: {SharePointPath}", path);
+                    if (ex is not null)
+                        completion.TrySetException(WrapAuth(ex));
+                    else
+                        completion.TrySetException(new InvalidOperationException($"Upload failed for {path}"));
                 }
             );
 
             _logger.LogInformation("Upload queued successfully! (Upload ID: {UploadId})", handle.UploadId);
 
-            // Wait for the upload to complete (optional - you can remove this if you want fire-and-forget)
-            // This ensures the method doesn't return until upload is done, matching the interface contract
-            await Task.Run(() => {
-                // Wait up to 5 minutes for upload to complete
-                var startTime = DateTime.Now;
-                var timeout = TimeSpan.FromMinutes(5);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(_uploadTimeout);
+            using (timeoutCts.Token.Register(() =>
+                   completion.TrySetException(new TimeoutException($"Upload timed out for file: {sharePointPath}"))))
+            {
+                await completion.Task.ConfigureAwait(false);
+            }
 
-                while (!handle.IsComplete() && (DateTime.Now - startTime) < timeout)
-                {
-                    Thread.Sleep(1000); // Wait 1 second before checking again
-                }
-
-                if (!handle.IsComplete())
-                {
-                    throw new TimeoutException($"Upload timed out for file: {sharePointPath}");
-                }
-
-                // Since we already checked IsComplete(), and it returned true,
-                // we know the upload either completed or failed.
-                // For now, assume success if we get here (could be enhanced to check actual status)
-            });
+            if (uploadError is not null)
+                throw WrapAuth(uploadError);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to upload file: {FilePath} -> {SharePointPath}", localFilePath, sharePointPath);
             throw;
         }
+    }
+
+    public async Task<bool> RemoteFileExistsAsync(string localFilePath, CancellationToken cancellationToken = default)
+    {
+        var sharePointPath = SharePointPathMapper.GetSharePointPath(_watchPath, localFilePath);
+        try
+        {
+            return await ETCFileAsync.ExistsAsync(sharePointPath, _site);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "ETCStorageHelper exists check failed for {SharePointPath}; falling back to Graph.", sharePointPath);
+            return await _graph.FileExistsAsync(sharePointPath, cancellationToken);
+        }
+    }
+
+    private static Exception WrapAuth(Exception ex)
+    {
+        if (ex is SharePointAuthException)
+            return ex;
+
+        if (SharePointAuthError.IsAuthFailure(ex, out var code, out var expired))
+        {
+            var message = expired
+                ? $"SharePointAuthFailure: expired client secret ({SharePointAuthError.ExpiredSecretCode}). Rotate the Azure AD app registration client secret and update SharePoint:ClientSecret. {ex.Message}"
+                : $"SharePointAuthFailure: Graph authentication failed. ErrorCode={code}. {ex.Message}";
+            return new SharePointAuthException(message, code, expired, ex);
+        }
+
+        return ex;
     }
 }

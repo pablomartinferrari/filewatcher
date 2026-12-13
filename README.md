@@ -1,19 +1,24 @@
 # File Watcher Service
 
-A Windows Service that monitors a scanner output folder and automatically uploads new files to SharePoint.
+A Windows Service that monitors a scanner output folder and automatically uploads new files to SharePoint through ETCStorageHelper (Microsoft Graph).
+
+**Installing or upgrading tonight?** See **[docs/operations.md](docs/operations.md)** for install/upgrade steps, Application Insights, ready-to-paste KQL alerts, Azure Arc, and secret rotation.
 
 ## Overview
 
-This service runs on a Windows file server and watches a specified folder (and optionally its subfolders) for new files. When a file is fully written (not just created or partially written), the service calls an existing SharePoint upload DLL to copy the file to SharePoint.
+This service runs on a Windows file server and watches a specified folder (and optionally its subfolders) for new files. When a file is fully written (not just created or partially written), the service uploads it to SharePoint. A durable on-disk ledger plus periodic catch-up means files that arrived during an outage are uploaded after restart. Heartbeats and metrics go to Azure Application Insights so the service can be watched without a VPN.
 
 ## Features
 
 - **File System Monitoring**: Uses `FileSystemWatcher` to monitor file creation and changes
 - **Write Completion Detection**: Waits for files to be fully written before processing (configurable delay)
-- **SharePoint Integration**: Calls existing DLL for upload functionality
-- **Windows Service**: Runs automatically on server boot
-- **Comprehensive Logging**: Detailed logging to Windows Event Log
-- **Error Handling**: Robust error handling with retry logic
+- **Durable ledger**: Files seen, uploaded, and failed are persisted on disk with status, time, and error
+- **Self-healing catch-up**: Startup and periodic reconcile (default 15 minutes) uploads missing/failed files without re-uploading successes
+- **SharePoint Integration**: ETCStorageHelper / Microsoft Graph (app-only client secret). Do not use the DirectAPI REST uploader for production.
+- **Windows Service**: Delayed automatic start and restart-on-failure
+- **Azure observability**: OpenTelemetry → Application Insights (logs, traces, custom metrics, 1-minute heartbeat)
+- **Credential health check**: Distinct `SharePointAuthFailure` log for expired secrets (`AADSTS7000222`)
+- **Error Handling**: Bounded concurrency, exponential backoff, retries that survive process restart
 
 ## Prerequisites
 
@@ -31,7 +36,7 @@ Run the build script as Administrator:
 .\build-and-publish.ps1
 ```
 
-This will create a self-contained executable in `FileWatcherService\bin\Release\net8.0\win-x64\publish\`
+This will create a self-contained executable in `FileWatcherService\bin\Release\net10.0\win-x64\publish\`
 
 ### 2. Configure the Service
 
@@ -45,12 +50,15 @@ Edit `appsettings.json` in the publish directory:
     "FileWriteDelayMs": 5000
   },
   "SharePoint": {
-    "UploaderType": "DirectAPI",
+    "UploaderType": "ETCStorageHelper",
     "TenantId": "your-tenant-id",
     "ClientId": "your-client-id",
-    "ClientSecret": "your-client-secret",
+    "ClientSecret": "YOUR_CLIENT_SECRET_HERE",
     "SiteUrl": "https://yourtenant.sharepoint.com/sites/yoursite",
     "LibraryName": "Documents"
+  },
+  "ApplicationInsights": {
+    "ConnectionString": ""
   }
 }
 ```
@@ -58,7 +66,7 @@ Edit `appsettings.json` in the publish directory:
 - `WatchPath`: The folder to monitor for new files
 - `IncludeSubdirectories`: Whether to monitor subfolders
 - `FileWriteDelayMs`: How long to wait after last write before processing (prevents processing incomplete files)
-- `UploaderType`: "DirectAPI" (default) or "ETCStorageHelper"
+- `UploaderType`: `"ETCStorageHelper"` (required for app-only Graph). `"DirectAPI"` is leftover and is rejected by SharePoint for client-secret auth.
 - `TenantId`: Azure AD tenant ID for SharePoint access
 - `ClientId`: Azure AD app registration client ID
 - `ClientSecret`: Azure AD app registration client secret
@@ -78,25 +86,16 @@ Run the installation script as Administrator:
 ```
 
 This will:
-- Install the service with automatic startup
+- Install the service with **delayed automatic** startup
+- Configure **restart on failure**
 - Start the service
 - Display service status
 
+Upgrade an existing install with `.\install-service.ps1 -Upgrade` after copying new binaries (keep `appsettings.json` and the ledger). Full steps: [docs/operations.md](docs/operations.md).
+
 ## Uploader Types
 
-The service supports two uploader implementations:
-
-### Direct API Uploader (Default)
-- Uses direct REST API calls to SharePoint
-- No external dependencies
-- Lightweight and fast
-- Set `"UploaderType": "DirectAPI"` in appsettings.json
-
-### ETCStorageHelper Uploader
-- Uses the ETCStorageHelper .NET library
-- Provides additional features like caching and background uploads
-- More robust error handling and retry logic
-- Set `"UploaderType": "ETCStorageHelper"` in appsettings.json
+Production must use **ETCStorageHelper** (Microsoft Graph, app-only). The DirectAPI / `SharePointUploader.cs` REST path is not used for new work: SharePoint rejects app-only client secrets on that route.
 
 ## Configuration
 
@@ -107,7 +106,12 @@ The service supports two uploader implementations:
 | `FileWatcher:WatchPath` | Folder to monitor | C:\temp |
 | `FileWatcher:IncludeSubdirectories` | Monitor subfolders | true |
 | `FileWatcher:FileWriteDelayMs` | Delay before processing files (ms) | 5000 |
-| `SharePoint:UploaderType` | Uploader implementation ("DirectAPI" or "ETCStorageHelper") | DirectAPI |
+| `FileWatcher:LedgerPath` | Durable tracking file | `%ProgramData%\FileWatcherService\ledger.json` |
+| `FileWatcher:ReconcileIntervalMinutes` | Catch-up scan interval | 15 |
+| `FileWatcher:MaxConcurrentUploads` | Backlog throttle | 2 |
+| `FileWatcher:SkipIfExistsInSharePoint` | Skip upload when Graph says the file exists | false |
+| `SharePoint:UploaderType` | Uploader implementation (use `ETCStorageHelper`) | ETCStorageHelper |
+| `ApplicationInsights:ConnectionString` | Azure Monitor connection string (optional) | |
 | `SharePoint:TenantId` | Azure AD tenant ID | |
 | `SharePoint:ClientId` | Azure AD app registration client ID | |
 | `SharePoint:ClientSecret` | Azure AD app registration client secret | |
@@ -136,8 +140,9 @@ The service reads SharePoint configuration from `App.config`:
 The service logs to:
 - Windows Event Log (Application)
 - Console (when run interactively)
+- Azure Application Insights (when `ApplicationInsights:ConnectionString` or `APPLICATIONINSIGHTS_CONNECTION_STRING` is set)
 
-Log levels can be configured in `appsettings.json` under the `Logging` section.
+Log levels can be configured in `appsettings.json` under the `Logging` section. Alert KQL and heartbeat details: [docs/operations.md](docs/operations.md).
 
 ## Service Management
 
@@ -166,8 +171,10 @@ Stop-Service -Name FileWatcherService
 1. **File Detection**: The service monitors the specified folder using `FileSystemWatcher`
 2. **Write Completion**: When a file is created/changed, it's added to a pending queue
 3. **Processing Delay**: After the configured delay with no further changes, the file is considered complete
-4. **Upload**: The service calls the configured uploader's `UploadAsync` method
-5. **Error Handling**: Failed uploads are logged; temporary failures may be retried
+4. **Ledger**: The file is recorded on disk (pending / uploaded / failed)
+5. **Upload**: ETCStorageHelper uploads via Microsoft Graph; success is not assumed until the library callback succeeds
+6. **Catch-up**: Startup and periodic reconcile upload anything the watcher missed or that previously failed
+7. **Error Handling**: Failures are persisted and retried with backoff; auth errors are logged as `SharePointAuthFailure`
 
 ## DLL Requirements
 

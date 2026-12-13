@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>ETCStorageHelper</RootNamespace>
+    <AssemblyName>ETCStorageHelper</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <Description>Minimal compile-time stub used only when the real ETCStorageHelper.dll is not present. Do not deploy this assembly to production.</Description>
+  </PropertyGroup>
+
+</Project>

@@ -24,3 +24,11 @@ Desktop.ini
 # Temporary files
 *.tmp
 *.temp
+
+# Test / coverage
+TestResults/
+coverage/
+
+# Runtime ledger (never commit production tracking data)
+ledger.json
+ledger.json.bak

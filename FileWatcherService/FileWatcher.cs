@@ -1,10 +1,6 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Configuration;
-using System.IO;
-using System.Collections.Generic;
-using System.Threading;
-using System.Threading.Tasks;
+using Microsoft.Extensions.Options;
 
 namespace FileWatcherService;
 
@@ -14,52 +10,50 @@ namespace FileWatcherService;
 public class FileWatcher : BackgroundService
 {
     private readonly ILogger<FileWatcher> _logger;
-    private readonly ISharePointUploader _sharePointUploader;
-    private readonly string _watchPath;
-    private readonly bool _includeSubdirectories;
-    private readonly int _fileWriteDelayMs;
+    private readonly UploadCoordinator _coordinator;
+    private readonly FileWatcherOptions _options;
     private FileSystemWatcher? _watcher;
-    private readonly Dictionary<string, DateTime> _pendingFiles = new();
-    private readonly Dictionary<string, (int retryCount, DateTime lastAttempt)> _retryAttempts = new();
-    private readonly Timer _processingTimer;
+    private readonly Dictionary<string, DateTime> _pendingFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (int retryCount, DateTime lastAttempt)> _retryAttempts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _processGate = new(1, 1);
 
     public FileWatcher(
         ILogger<FileWatcher> logger,
-        ISharePointUploader sharePointUploader,
-        IConfiguration configuration)
+        UploadCoordinator coordinator,
+        IOptions<FileWatcherOptions> options)
     {
         _logger = logger;
-        _sharePointUploader = sharePointUploader;
+        _coordinator = coordinator;
+        _options = options.Value;
 
-        var fileWatcherConfig = configuration.GetSection("FileWatcher");
-        _watchPath = fileWatcherConfig.GetValue<string>("WatchPath") ?? throw new ArgumentNullException("FileWatcher:WatchPath configuration is required");
-        _includeSubdirectories = fileWatcherConfig.GetValue<bool>("IncludeSubdirectories");
-        _fileWriteDelayMs = fileWatcherConfig.GetValue<int>("FileWriteDelayMs");
-
-        // Timer to process files that have finished being written
-        _processingTimer = new Timer(ProcessPendingFiles, null, TimeSpan.Zero, TimeSpan.FromMilliseconds(1000));
+        if (string.IsNullOrWhiteSpace(_options.WatchPath))
+            throw new ArgumentNullException("FileWatcher:WatchPath configuration is required");
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
-            if (!Directory.Exists(_watchPath))
+            if (!Directory.Exists(_options.WatchPath))
             {
-                _logger.LogWarning("Watch directory does not exist: {WatchPath}. Creating it.", _watchPath);
-                Directory.CreateDirectory(_watchPath);
+                _logger.LogWarning("Watch directory does not exist: {WatchPath}. Creating it.", _options.WatchPath);
+                Directory.CreateDirectory(_options.WatchPath);
             }
 
             InitializeFileWatcher();
 
-            _logger.LogInformation("File watcher started. Monitoring: {WatchPath}, IncludeSubdirs: {IncludeSubdirs}",
-                _watchPath, _includeSubdirectories);
+            _logger.LogInformation(
+                "File watcher started. Monitoring: {WatchPath}, IncludeSubdirs: {IncludeSubdirs}",
+                _options.WatchPath, _options.IncludeSubdirectories);
 
-            // Keep the service running
-            while (!stoppingToken.IsCancellationRequested)
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                await Task.Delay(1000, stoppingToken);
+                await ProcessPendingFilesAsync(stoppingToken);
             }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -69,15 +63,14 @@ public class FileWatcher : BackgroundService
         finally
         {
             _watcher?.Dispose();
-            await _processingTimer.DisposeAsync();
         }
     }
 
     private void InitializeFileWatcher()
     {
-        _watcher = new FileSystemWatcher(_watchPath)
+        _watcher = new FileSystemWatcher(_options.WatchPath)
         {
-            IncludeSubdirectories = _includeSubdirectories,
+            IncludeSubdirectories = _options.IncludeSubdirectories,
             NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
             EnableRaisingEvents = true
         };
@@ -95,8 +88,7 @@ public class FileWatcher : BackgroundService
 
     private void OnFileChanged(object sender, FileSystemEventArgs e)
     {
-        // Only process if it's a file (not directory) and not a temporary file
-        if (File.Exists(e.FullPath) && !IsTemporaryFile(e.FullPath))
+        if (File.Exists(e.FullPath) && FileFilters.ShouldWatch(e.FullPath))
         {
             _logger.LogDebug("File changed: {FilePath}", e.FullPath);
             AddOrUpdatePendingFile(e.FullPath);
@@ -105,199 +97,107 @@ public class FileWatcher : BackgroundService
 
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
-        _logger.LogError(e.GetException(), "FileSystemWatcher error occurred");
+        _logger.LogError(e.GetException(), "FileSystemWatcher error occurred. Catch-up reconciliation will recover missed files.");
     }
 
     private void AddOrUpdatePendingFile(string filePath)
     {
+        if (!FileFilters.ShouldWatch(filePath))
+            return;
+
         lock (_pendingFiles)
         {
             _pendingFiles[filePath] = DateTime.UtcNow;
         }
     }
 
-    private void ProcessPendingFiles(object? state)
+    private async Task ProcessPendingFilesAsync(CancellationToken cancellationToken)
     {
-        var filesToProcess = new List<string>();
-
-        lock (_pendingFiles)
-        {
-            lock (_retryAttempts)
-            {
-                var cutoffTime = DateTime.UtcNow.AddMilliseconds(-_fileWriteDelayMs);
-                var now = DateTime.UtcNow;
-
-                foreach (var kvp in _pendingFiles)
-                {
-                    if (!File.Exists(kvp.Key))
-                        continue;
-
-                    // Check if file is ready for processing
-                    var isInitialDelayPassed = kvp.Value <= cutoffTime;
-
-                    // Check retry delay for files that have failed before
-                    var isRetryDelayPassed = true;
-                    if (_retryAttempts.TryGetValue(kvp.Key, out var retryInfo))
-                    {
-                        var (retryCount, lastAttempt) = retryInfo;
-                        // Exponential backoff: wait 2^retryCount seconds, max 5 minutes
-                        var backoffSeconds = Math.Min(Math.Pow(2, retryCount), 300);
-                        var nextRetryTime = lastAttempt.AddSeconds(backoffSeconds);
-                        isRetryDelayPassed = now >= nextRetryTime;
-                    }
-
-                    if (isInitialDelayPassed && isRetryDelayPassed)
-                    {
-                        filesToProcess.Add(kvp.Key);
-                    }
-                }
-
-                // Remove processed files from pending list
-                foreach (var file in filesToProcess)
-                {
-                    _pendingFiles.Remove(file);
-                }
-            }
-        }
-
-        // Process files outside the lock
-        foreach (var filePath in filesToProcess)
-        {
-            Task.Run(() => ProcessFileAsync(filePath));
-        }
-    }
-
-    private async Task ProcessFileAsync(string filePath)
-    {
-        const int maxRetryAttempts = 10;
+        if (!await _processGate.WaitAsync(0, cancellationToken))
+            return;
 
         try
         {
-            // Double-check the file exists and is not locked
-            if (!File.Exists(filePath))
+            var filesToProcess = new List<string>();
+
+            lock (_pendingFiles)
             {
-                _logger.LogWarning("File no longer exists, skipping: {FilePath}", filePath);
                 lock (_retryAttempts)
                 {
-                    _retryAttempts.Remove(filePath);
+                    var cutoffTime = DateTime.UtcNow.AddMilliseconds(-_options.FileWriteDelayMs);
+                    var now = DateTime.UtcNow;
+
+                    foreach (var kvp in _pendingFiles)
+                    {
+                        if (!File.Exists(kvp.Key))
+                            continue;
+
+                        var isInitialDelayPassed = kvp.Value <= cutoffTime;
+                        var isRetryDelayPassed = true;
+                        if (_retryAttempts.TryGetValue(kvp.Key, out var retryInfo))
+                        {
+                            var (retryCount, lastAttempt) = retryInfo;
+                            var backoffSeconds = Math.Min(Math.Pow(2, retryCount), 300);
+                            var nextRetryTime = lastAttempt.AddSeconds(backoffSeconds);
+                            isRetryDelayPassed = now >= nextRetryTime;
+                        }
+
+                        if (isInitialDelayPassed && isRetryDelayPassed)
+                            filesToProcess.Add(kvp.Key);
+                    }
+
+                    foreach (var file in filesToProcess)
+                        _pendingFiles.Remove(file);
                 }
-                return;
             }
 
-            // Try to open the file to ensure it's not locked
-            using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            foreach (var filePath in filesToProcess)
             {
-                // File is accessible, proceed with upload
-            }
-
-            _logger.LogInformation("Processing completed file: {FilePath}", filePath);
-
-            // Run the upload on a background thread since it's synchronous
-            await Task.Run(() => _sharePointUploader.UploadAsync(filePath));
-
-            _logger.LogInformation("Successfully processed file: {FilePath}", filePath);
-
-            // Clear retry attempts on success
-            lock (_retryAttempts)
-            {
-                _retryAttempts.Remove(filePath);
-            }
-        }
-        catch (IOException ex)
-        {
-            // File might still be in use, add it back to pending with retry tracking
-            lock (_retryAttempts)
-            {
-                var (retryCount, lastAttempt) = _retryAttempts.GetValueOrDefault(filePath, (0, DateTime.MinValue));
-                retryCount++;
-                _retryAttempts[filePath] = (retryCount, DateTime.UtcNow);
-
-                if (retryCount >= maxRetryAttempts)
+                try
                 {
-                    _logger.LogError(ex, "File still in use after {MaxRetries} attempts, giving up: {FilePath}",
-                        maxRetryAttempts, filePath);
-                    _retryAttempts.Remove(filePath);
-                    return;
+                    await _coordinator.ProcessFileAsync(filePath, cancellationToken);
+                    lock (_retryAttempts)
+                    {
+                        _retryAttempts.Remove(filePath);
+                    }
                 }
-
-                var backoffSeconds = Math.Min(Math.Pow(2, retryCount), 300);
-                _logger.LogWarning(ex, "File still in use, will retry in {BackoffSeconds}s (attempt {Attempt}/{Max}): {FilePath}",
-                    backoffSeconds, retryCount, maxRetryAttempts, filePath);
+                catch (IOException ex)
+                {
+                    HandleLockedFile(filePath, ex);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
             }
-
-            AddOrUpdatePendingFile(filePath);
         }
-        catch (Exception ex)
+        finally
         {
-            _logger.LogError(ex, "Failed to process file: {FilePath}", filePath);
-            // Clear retry attempts on permanent errors
-            lock (_retryAttempts)
-            {
-                _retryAttempts.Remove(filePath);
-            }
+            _processGate.Release();
         }
     }
 
-    private static bool IsTemporaryFile(string filePath)
+    private void HandleLockedFile(string filePath, IOException ex)
     {
-        var fileName = Path.GetFileName(filePath).ToLowerInvariant();
-
-        // Office temporary files
-        if (fileName.StartsWith("~$") || fileName.Contains("~$"))
-            return true;
-
-        // Windows system and cache files
-        var systemFiles = new[]
+        lock (_retryAttempts)
         {
-            "thumb.db",           // Windows thumbnail cache
-            "thumbs.db",          // Alternative thumbnail cache
-            "desktop.ini",        // Desktop settings
-            ".ds_store",          // macOS directory settings
-            "folder.jpg",         // Windows folder image
-            "folder.gif",         // Windows folder image
-            "albumartsmall.jpg",  // Windows media folder art
-            "albumart.jpg",       // Windows media folder art
-            "autorun.inf",        // Auto-run configuration
-            ".trashes",           // macOS trash
-            ".fseventsd",         // macOS file system events
-            ".documentrevisions-v100", // macOS document revisions
-            ".temporaryitems",    // macOS temporary items
-            ".apdisk",           // macOS disk image temporary
-            ".appledouble",      // macOS resource fork
-            ".lsoverride",       // macOS launch services override
-            "icon?",             // macOS custom icons
-            ".volumeicon.icns",  // macOS volume icons
-            ".appledb",          // macOS database
-            ".applesingle",      // macOS single fork
-            ".metadata_never_index", // macOS metadata
-            ".ql_disablethumbnails", // macOS Quick Look
-            ".ql_disablecache"   // macOS Quick Look cache
-        };
+            var (retryCount, _) = _retryAttempts.GetValueOrDefault(filePath, (0, DateTime.MinValue));
+            retryCount++;
+            _retryAttempts[filePath] = (retryCount, DateTime.UtcNow);
 
-        if (systemFiles.Contains(fileName))
-            return true;
+            if (retryCount >= _options.MaxRetryAttempts)
+            {
+                _logger.LogError(ex, "File still in use after {MaxRetries} attempts, giving up live retry (catch-up will try later): {FilePath}",
+                    _options.MaxRetryAttempts, filePath);
+                _retryAttempts.Remove(filePath);
+                return;
+            }
 
-        // Files with temporary extensions
-        var tempExtensions = new[]
-        {
-            ".tmp",
-            ".temp",
-            ".bak",
-            ".backup",
-            ".old",
-            ".orig",
-            ".swp",
-            ".swo",
-            ".lock",
-            ".lck",
-            ".part",
-            ".partial",
-            ".crdownload",
-            ".download",
-            ".tmpdownload"
-        };
+            var backoffSeconds = Math.Min(Math.Pow(2, retryCount), 300);
+            _logger.LogWarning(ex, "File still in use, will retry in {BackoffSeconds}s (attempt {Attempt}/{Max}): {FilePath}",
+                backoffSeconds, retryCount, _options.MaxRetryAttempts, filePath);
+        }
 
-        var extension = Path.GetExtension(fileName);
-        return tempExtensions.Contains(extension.ToLowerInvariant());
+        AddOrUpdatePendingFile(filePath);
     }
 }
