@@ -18,6 +18,8 @@ public readonly record struct DiscoveryResult(
 /// </summary>
 public static class FolderReconciler
 {
+    internal const int MaxDirectoryDepth = 64;
+
     public static DiscoveryResult Discover(
         string watchPath,
         bool includeSubdirectories)
@@ -28,21 +30,22 @@ public static class FolderReconciler
         bool includeSubdirectories,
         IDirectoryListing listing)
     {
-        if (string.IsNullOrWhiteSpace(watchPath) || !listing.DirectoryExists(watchPath))
+        if (string.IsNullOrWhiteSpace(watchPath))
             return DiscoveryResult.Empty;
 
+        // Do not trust Directory.Exists on UNC: it can be false while the share is
+        // listable, or true while listing fails. Always attempt the walk.
         var files = new List<DiscoveredFile>();
         var skipped = new List<string>();
         var enumerated = new List<string>();
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var stack = new Stack<string>();
-        stack.Push(watchPath);
+        var stack = new Stack<(string Path, int Depth)>();
+        stack.Push((watchPath, 0));
+        visited.Add(Normalize(watchPath));
 
         while (stack.Count > 0)
         {
-            var dir = stack.Pop();
-            if (!visited.Add(Normalize(dir)))
-                continue;
+            var (dir, depth) = stack.Pop();
 
             try
             {
@@ -105,10 +108,16 @@ public static class FolderReconciler
                 {
                     try
                     {
-                        var attrs = listing.GetAttributes(sub);
-                        if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        if (depth + 1 > MaxDirectoryDepth)
                             continue;
-                        stack.Push(sub);
+
+                        // Follow DFS links / junctions (person folders on the lab UNC share).
+                        // Visit by the walk path, not the resolved target, so two DFS links
+                        // that share a target are still both scanned. Depth cap stops
+                        // junction-to-parent loops.
+                        if (!visited.Add(Normalize(sub)))
+                            continue;
+                        stack.Push((sub, depth + 1));
                     }
                     catch (UnauthorizedAccessException)
                     {

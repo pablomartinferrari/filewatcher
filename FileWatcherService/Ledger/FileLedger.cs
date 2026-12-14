@@ -208,7 +208,14 @@ public sealed class FileLedger : IDisposable
     {
         lock (_sync)
         {
-            FlushLocked();
+            try
+            {
+                FlushLocked();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Transient ledger flush error for {LedgerPath}; in-memory state is kept.", _path);
+            }
         }
     }
 
@@ -274,18 +281,41 @@ public sealed class FileLedger : IDisposable
 
         var json = JsonSerializer.Serialize(snapshot, JsonOptions);
         var tempPath = _path + ".tmp";
-        File.WriteAllText(tempPath, json);
+        const int maxAttempts = 6;
+        Exception? lastError = null;
 
-        if (File.Exists(_path))
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            File.Replace(tempPath, _path, _path + ".bak", ignoreMetadataErrors: true);
-        }
-        else
-        {
-            File.Move(tempPath, _path);
+            try
+            {
+                File.WriteAllText(tempPath, json);
+                if (File.Exists(_path))
+                {
+                    File.Replace(tempPath, _path, _path + ".bak", ignoreMetadataErrors: true);
+                }
+                else if (File.Exists(tempPath))
+                {
+                    File.Move(tempPath, _path, overwrite: true);
+                }
+
+                _dirty = false;
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                lastError = ex;
+                if (attempt == maxAttempts)
+                    break;
+                var delayMs = (int)Math.Min(1000, 50 * Math.Pow(2, attempt - 1));
+                Thread.Sleep(delayMs);
+            }
         }
 
-        _dirty = false;
+        _logger.LogWarning(
+            lastError,
+            "Could not flush ledger to {LedgerPath} after {Attempts} attempts (file may be in use). In-memory state is kept and flush will retry.",
+            _path,
+            maxAttempts);
     }
 
     private LedgerSnapshot? TryRead(string path)
