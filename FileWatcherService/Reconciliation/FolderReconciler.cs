@@ -2,51 +2,135 @@ namespace FileWatcherService;
 
 public readonly record struct DiscoveredFile(string FullPath, long Size, DateTime LastWriteUtc);
 
+public readonly record struct DiscoveryResult(
+    IReadOnlyList<DiscoveredFile> Files,
+    IReadOnlyList<string> SkippedFolders,
+    IReadOnlyList<string> EnumeratedFolders)
+{
+    public static readonly DiscoveryResult Empty = new(
+        Array.Empty<DiscoveredFile>(),
+        Array.Empty<string>(),
+        Array.Empty<string>());
+}
+
 /// <summary>
 /// Compares the watched folder against the durable ledger and returns files that still need to be uploaded.
 /// </summary>
 public static class FolderReconciler
 {
-    public static IReadOnlyList<DiscoveredFile> Discover(
+    public static DiscoveryResult Discover(
         string watchPath,
         bool includeSubdirectories)
+        => Discover(watchPath, includeSubdirectories, FileSystemDirectoryListing.Instance);
+
+    public static DiscoveryResult Discover(
+        string watchPath,
+        bool includeSubdirectories,
+        IDirectoryListing listing)
     {
-        if (!Directory.Exists(watchPath))
-            return Array.Empty<DiscoveredFile>();
+        if (string.IsNullOrWhiteSpace(watchPath) || !listing.DirectoryExists(watchPath))
+            return DiscoveryResult.Empty;
 
-        // SearchOption.AllDirectories aborts the whole walk on UnauthorizedAccessException
-        // (production: unreadable subfolders such as "...\Chris\Ice storm damage").
-        var enumeration = new EnumerationOptions
-        {
-            RecurseSubdirectories = includeSubdirectories,
-            IgnoreInaccessible = true,
-            AttributesToSkip = FileAttributes.None,
-            ReturnSpecialDirectories = false
-        };
-        var results = new List<DiscoveredFile>();
+        var files = new List<DiscoveredFile>();
+        var skipped = new List<string>();
+        var enumerated = new List<string>();
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var stack = new Stack<string>();
+        stack.Push(watchPath);
 
-        foreach (var file in Directory.EnumerateFiles(watchPath, "*", enumeration))
+        while (stack.Count > 0)
         {
-            if (!FileFilters.ShouldWatch(file))
+            var dir = stack.Pop();
+            if (!visited.Add(Normalize(dir)))
                 continue;
 
             try
             {
-                var info = new FileInfo(file);
-                if (!info.Exists)
-                    continue;
-                results.Add(new DiscoveredFile(info.FullName, info.Length, info.LastWriteTimeUtc));
-            }
-            catch (IOException)
-            {
-                // File may have been deleted while enumerating.
+                foreach (var file in listing.EnumerateFiles(dir))
+                {
+                    if (!FileFilters.ShouldWatch(file))
+                        continue;
+
+                    try
+                    {
+                        var info = new FileInfo(file);
+                        if (!info.Exists)
+                            continue;
+                        files.Add(new DiscoveredFile(info.FullName, info.Length, info.LastWriteTimeUtc));
+                    }
+                    catch (IOException)
+                    {
+                        // File may have been deleted while enumerating.
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
             }
             catch (UnauthorizedAccessException)
             {
+                skipped.Add(dir);
+                continue;
+            }
+            catch (IOException)
+            {
+                skipped.Add(dir);
+                continue;
+            }
+
+            enumerated.Add(dir);
+
+            if (!includeSubdirectories)
+                continue;
+
+            IEnumerable<string> subdirs;
+            try
+            {
+                subdirs = listing.EnumerateDirectories(dir);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                skipped.Add(dir);
+                continue;
+            }
+            catch (IOException)
+            {
+                skipped.Add(dir);
+                continue;
+            }
+
+            try
+            {
+                foreach (var sub in subdirs)
+                {
+                    try
+                    {
+                        var attrs = listing.GetAttributes(sub);
+                        if ((attrs & FileAttributes.ReparsePoint) != 0)
+                            continue;
+                        stack.Push(sub);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        skipped.Add(sub);
+                    }
+                    catch (IOException)
+                    {
+                        skipped.Add(sub);
+                    }
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                skipped.Add(dir);
+            }
+            catch (IOException)
+            {
+                skipped.Add(dir);
             }
         }
 
-        return results;
+        return new DiscoveryResult(files, skipped, enumerated);
     }
 
     public static IReadOnlyList<string> FindFilesNeedingUpload(
@@ -110,5 +194,17 @@ public static class FolderReconciler
         }
 
         return count;
+    }
+
+    private static string Normalize(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception)
+        {
+            return path;
+        }
     }
 }

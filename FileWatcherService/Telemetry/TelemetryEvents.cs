@@ -12,10 +12,16 @@ public static class TelemetryEvents
     public const string SharePointSecretExpiring = "SharePointSecretExpiring";
     public const string UploadFailure = "FileWatcherUploadFailure";
     public const string HealthCheckOk = "SharePointHealthCheckOk";
+    public const string SkippedFolder = "FileWatcherSkippedFolder";
+    public const string SkippedFolderRecovered = "FileWatcherSkippedFolderRecovered";
+    public const string ReconcileSkippedFolders = "FileWatcherReconcileSkippedFolders";
 
     public static readonly EventId HeartbeatId = new(1000, Heartbeat);
     public static readonly EventId AuthFailureId = new(2001, SharePointAuthFailure);
     public static readonly EventId SecretExpiringId = new(2002, SharePointSecretExpiring);
     public static readonly EventId UploadFailureId = new(3001, UploadFailure);
     public static readonly EventId HealthCheckOkId = new(2000, HealthCheckOk);
+    public static readonly EventId SkippedFolderId = new(4001, SkippedFolder);
+    public static readonly EventId SkippedFolderRecoveredId = new(4002, SkippedFolderRecovered);
+    public static readonly EventId ReconcileSkippedFoldersId = new(4000, ReconcileSkippedFolders);
 }

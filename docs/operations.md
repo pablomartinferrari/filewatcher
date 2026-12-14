@@ -209,6 +209,7 @@ If no connection string is set, the service logs `Application Insights is not co
 | `filewatcher.files.upload_failures` | Failed uploads |
 | `filewatcher.backlog.count` | Files not yet successfully uploaded |
 | `filewatcher.upload.seconds_since_last_success` | Freshness of the last success |
+| `filewatcher.reconcile.skipped_folders` | Folders skipped this reconcile because the service account cannot read them (tagged `instance`) |
 
 ---
 
@@ -351,6 +352,38 @@ Interpretation: that instance still has more than 20 pending files, and its back
 
 You can also chart `filewatcher.backlog.count` split by `instance`.
 
+### Skipped folders (inaccessible subfolders)
+
+Reconcile skips folders the service account cannot read (for example `...\Chris\Ice storm damage`) and continues the rest of the tree. The first time a folder is skipped in this process, a **Warning** is logged; if it becomes readable later, an **Information** log is emitted. Each run also logs `FileWatcherReconcileSkippedFolders` and updates `filewatcher.reconcile.skipped_folders`.
+
+List skipped folders per instance:
+
+```kusto
+traces
+| where timestamp > ago(24h)
+| where message has "Skipping folder that the service account cannot read"
+   or customDimensions.EventName == "FileWatcherSkippedFolder"
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+| extend Folder = extract(@"cannot read: (.+)$", 1, message)
+| summarize LastSeen=max(timestamp), Hits=count() by instance, Folder
+| order by instance, LastSeen desc
+```
+
+Chart the gauge:
+
+```kusto
+customMetrics
+| where timestamp > ago(24h)
+| where name == "filewatcher.reconcile.skipped_folders"
+| summarize AvgSkipped=avg(value), MaxSkipped=max(value)
+    by bin(timestamp, 15m), instance=tostring(customDimensions["instance"])
+```
+
 ---
 
 ## Optional: onboard the server to Azure Arc
@@ -444,3 +477,4 @@ All keys are optional except the ones you already use. Defaults apply when omitt
 | Intermittent Graph errors | Alert 3 upload failures; traces `FileWatcherUploadFailure` |
 | Last file that made it | Heartbeat `lastSuccessFile=` or ledger `lastSuccessfulFile` |
 | Service will not start, **Access is denied** | ThreatLocker on ETC servers must allow `FileWatcherService.exe` **by path** for **SVC-SchTsk** (the service logon). Path-based allow, not hash-only — the binary changes on each publish. |
+| Unreadable subfolder | Warning `FileWatcherSkippedFolder` / `Skipping folder that the service account cannot read`; metric `filewatcher.reconcile.skipped_folders` |

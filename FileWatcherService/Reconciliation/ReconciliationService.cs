@@ -14,6 +14,7 @@ public sealed class ReconciliationService : BackgroundService
     private readonly TelemetryState _telemetry;
     private readonly FileWatcherOptions _options;
     private readonly ILogger<ReconciliationService> _logger;
+    private readonly HashSet<string> _skippedFolders = new(StringComparer.OrdinalIgnoreCase);
 
     public ReconciliationService(
         UploadCoordinator coordinator,
@@ -53,9 +54,10 @@ public sealed class ReconciliationService : BackgroundService
             }
 
             var discovered = FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories);
+            ReportSkippedFolders(discovered);
             using (_ledger.BeginBulkUpdate())
             {
-                foreach (var file in discovered)
+                foreach (var file in discovered.Files)
                 {
                     var spPath = SharePointPathMapper.GetSharePointPath(_options.WatchPath, file.FullPath);
                     _ledger.MarkSeen(file.FullPath, file.Size, new DateTimeOffset(file.LastWriteUtc, TimeSpan.Zero), spPath);
@@ -63,20 +65,21 @@ public sealed class ReconciliationService : BackgroundService
             }
 
             var needed = FolderReconciler.FindFilesNeedingUpload(
-                discovered,
+                discovered.Files,
                 _ledger,
                 DateTime.UtcNow,
                 _options.MaxBackoffSeconds);
 
-            var backlog = FolderReconciler.CountPendingBacklog(discovered, _ledger);
+            var backlog = FolderReconciler.CountPendingBacklog(discovered.Files, _ledger);
             _telemetry.BacklogCount = backlog;
             _telemetry.HydrateFromLedger(_ledger);
 
             _logger.LogInformation(
-                "Reconciliation scan found {Discovered} files, {Needed} needing upload, backlog={Backlog}. Last success: {LastSuccess} ({LastFile})",
-                discovered.Count,
+                "Reconciliation scan found {Discovered} files, {Needed} needing upload, backlog={Backlog}, skippedFolders={SkippedCount}. Last success: {LastSuccess} ({LastFile})",
+                discovered.Files.Count,
                 needed.Count,
                 backlog,
+                discovered.SkippedFolders.Count,
                 _ledger.LastSuccessfulUploadUtc,
                 _ledger.LastSuccessfulFile);
 
@@ -86,7 +89,7 @@ public sealed class ReconciliationService : BackgroundService
             await _coordinator.ProcessManyAsync(needed, cancellationToken);
 
             _telemetry.BacklogCount = FolderReconciler.CountPendingBacklog(
-                FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories),
+                FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories).Files,
                 _ledger);
 
             _logger.LogInformation(
@@ -101,5 +104,59 @@ public sealed class ReconciliationService : BackgroundService
         {
             _logger.LogError(ex, "Reconciliation run failed.");
         }
+    }
+
+    private void ReportSkippedFolders(DiscoveryResult discovery)
+    {
+        var instance = _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName;
+        _telemetry.SkippedFolderCount = discovery.SkippedFolders.Count;
+
+        var thisRun = new HashSet<string>(discovery.SkippedFolders, StringComparer.OrdinalIgnoreCase);
+        var enumerated = new HashSet<string>(discovery.EnumeratedFolders, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var folder in discovery.SkippedFolders)
+        {
+            if (_skippedFolders.Add(folder))
+            {
+                _logger.LogWarning(
+                    TelemetryEvents.SkippedFolderId,
+                    "{EventName} instance={Instance} Skipping folder that the service account cannot read: {Folder}",
+                    TelemetryEvents.SkippedFolder,
+                    instance,
+                    folder);
+            }
+        }
+
+        var recovered = new List<string>();
+        foreach (var previously in _skippedFolders)
+        {
+            if (thisRun.Contains(previously))
+                continue;
+
+            if (enumerated.Contains(previously))
+            {
+                _logger.LogInformation(
+                    TelemetryEvents.SkippedFolderRecoveredId,
+                    "{EventName} instance={Instance} Previously skipped folder is readable again: {Folder}",
+                    TelemetryEvents.SkippedFolderRecovered,
+                    instance,
+                    previously);
+                recovered.Add(previously);
+            }
+            else if (!Directory.Exists(previously))
+            {
+                recovered.Add(previously);
+            }
+        }
+
+        foreach (var folder in recovered)
+            _skippedFolders.Remove(folder);
+
+        _logger.LogInformation(
+            TelemetryEvents.ReconcileSkippedFoldersId,
+            "{EventName} instance={Instance} skippedFolders={SkippedCount}",
+            TelemetryEvents.ReconcileSkippedFolders,
+            instance,
+            discovery.SkippedFolders.Count);
     }
 }
