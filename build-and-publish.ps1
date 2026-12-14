@@ -19,13 +19,10 @@ Write-Host ""
 Write-Host "Cleaning previous build..." -ForegroundColor Gray
 dotnet clean $projectPath
 
-# Restore packages
-Write-Host "Restoring packages..." -ForegroundColor Gray
-dotnet restore $projectPath
-
-# Publish (build for $Runtime here — a RID-less `dotnet build` plus `publish --no-build` fails)
+# Publish restores for $Runtime itself. A RID-less restore plus `publish --no-restore`
+# fails with NETSDK1047 (assets file has no win-x64 target).
 Write-Host "Publishing project..." -ForegroundColor Gray
-$publishResult = dotnet publish $projectPath -c $Configuration -r $Runtime --self-contained -p:PublishSingleFile=true --no-restore
+$publishResult = dotnet publish $projectPath -c $Configuration -r $Runtime --self-contained -p:PublishSingleFile=true
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Publish failed!" -ForegroundColor Red
