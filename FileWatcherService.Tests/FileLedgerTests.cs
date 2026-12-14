@@ -106,4 +106,23 @@ public sealed class FileLedgerTests : IDisposable
         reloaded.Load();
         Assert.Equal(25, reloaded.GetAll().Count);
     }
+
+    [Fact]
+    public void Flush_DoesNotThrow_WhenLedgerFileIsLocked()
+    {
+        using var ledger = new FileLedger(_path, NullLogger<FileLedger>.Instance);
+        ledger.Load();
+        ledger.MarkSeen(Path.Combine(_dir, "a.pdf"), 1, DateTimeOffset.UtcNow);
+        Assert.True(File.Exists(_path));
+
+        using var lockStream = new FileStream(
+            _path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var thrown = Record.Exception(() =>
+        {
+            ledger.MarkSeen(Path.Combine(_dir, "b.pdf"), 2, DateTimeOffset.UtcNow);
+            ledger.Flush();
+        });
+        Assert.Null(thrown);
+        Assert.NotNull(ledger.Get(Path.Combine(_dir, "b.pdf")));
+    }
 }

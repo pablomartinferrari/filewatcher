@@ -55,7 +55,7 @@ Merge these into the **existing** file (do not replace the whole file). Keep `Wa
 }
 ```
 
-For the lab copy, use `"InstanceName": "LabScannerSharepointExport"` and `"LedgerPath": "C:\\ProgramData\\FileWatcherService\\LabScannerSharepointExport\\ledger.json"`.
+For the lab copy, use `"InstanceName": "LabScannerSharepointExport"` and `"LedgerPath": "C:\\ProgramData\\FileWatcherService\\LabScannerSharepointExport\\ledger.json"`. Keep existing `SharePoint:FolderPath` (`ETL`) — the service now prefixes it so uploads go to `ETL/Scans/...`. The **main** instance (`FileWatcherService`) must leave `FolderPath` empty or omit it so paths stay `Scanned Documents/...`.
 
 ### Where to paste the new client secret (old vs new keys)
 
@@ -66,6 +66,7 @@ Old installs store scanner settings in `appsettings.json` and Graph secrets in `
 | Watch folder | `FileWatcher:WatchPath` in `appsettings.json` | same |
 | Uploader | `UploaderType` / `SharePoint:UploaderType` in `appsettings.json` | `SharePoint:UploaderType` (`ETCStorageHelper`) |
 | Site / library | `SiteUrl` / `LibraryName` in `appsettings.json` (sometimes under `SharePoint`) | `SharePoint:SiteUrl`, `SharePoint:LibraryName` |
+| Library folder prefix | `FolderPath` in `appsettings.json` or `ETCStorage.Commercial.FolderPath` | `SharePoint:FolderPath` (lab: `ETL`; main: omit or empty) |
 | Tenant | `ETCStorage.Commercial.TenantId` in `FileWatcherService.dll.config` | `SharePoint:TenantId` |
 | App (client) ID | `ETCStorage.Commercial.ClientId` in `FileWatcherService.dll.config` | `SharePoint:ClientId` |
 | **Client secret** | **`ETCStorage.Commercial.ClientSecret`** in **`FileWatcherService.dll.config`** | **`SharePoint:ClientSecret`** in **`appsettings.json`** |
@@ -462,6 +463,7 @@ All keys are optional except the ones you already use. Defaults apply when omitt
 | `FileWatcher:HeartbeatIntervalSeconds` | `60` | Heartbeat |
 | `FileWatcher:UploadTimeoutMinutes` | `5` | Per-file upload wait |
 | `FileWatcher:MaxBackoffSeconds` | `900` | Cap on failed-file retry delay |
+| `SharePoint:FolderPath` | _(empty)_ | Prefix in front of `{watch folder}/{relative}`. Lab uses `ETL` → `ETL/Scans/...`. Main instance must stay empty. |
 | `SharePoint:ClientSecretExpiryUtc` | _(empty)_ | Enables `SharePointSecretExpiring` |
 | `ApplicationInsights:ConnectionString` | _(empty)_ | Azure Monitor export; empty = local only |
 
@@ -478,3 +480,4 @@ All keys are optional except the ones you already use. Defaults apply when omitt
 | Last file that made it | Heartbeat `lastSuccessFile=` or ledger `lastSuccessfulFile` |
 | Service will not start, **Access is denied** | ThreatLocker on ETC servers must allow `FileWatcherService.exe` **by path** for **SVC-SchTsk** (the service logon). Path-based allow, not hash-only — the binary changes on each publish. |
 | Unreadable subfolder | Warning `FileWatcherSkippedFolder` / `Skipping folder that the service account cannot read`; metric `filewatcher.reconcile.skipped_folders` |
+| Reconcile found 0 files | Warning `FileWatcherReconcileSummary` (`discovered=0`). Event Log only shows Warning/Error — this line is Warning so it is visible. Reconcile does **not** filter by file age; it should MarkSeen every file under the watch path. |

@@ -32,4 +32,10 @@ public sealed class FileWatcherOptions
     public int HeartbeatIntervalSeconds { get; set; } = 60;
     public int UploadTimeoutMinutes { get; set; } = 5;
     public int MaxBackoffSeconds { get; set; } = 900;
+
+    /// <summary>
+    /// Optional library-relative folder prefix from SharePoint:FolderPath
+    /// (or ETCStorage.Commercial.FolderPath). Empty keeps watch-folder-name-only paths.
+    /// </summary>
+    public string? SharePointFolderPath { get; set; }
 }

@@ -23,6 +23,8 @@ builder.Services.PostConfigure<FileWatcherOptions>(options =>
 {
     if (string.IsNullOrWhiteSpace(options.InstanceName))
         options.InstanceName = instanceName;
+    if (string.IsNullOrWhiteSpace(options.SharePointFolderPath))
+        options.SharePointFolderPath = SharePointSettings.Get(builder.Configuration, "FolderPath");
 });
 Console.WriteLine($"File watcher instance: {instanceName}");
 builder.AddFileWatcherTelemetry(instanceName);

@@ -13,6 +13,7 @@ public class ETCStorageHelperUploadService : ISharePointUploader
     private readonly GraphSharePointClient _graph;
     private readonly SharePointSite _site;
     private readonly string _watchPath;
+    private readonly string? _folderPath;
     private readonly TimeSpan _uploadTimeout;
 
     public ETCStorageHelperUploadService(
@@ -32,6 +33,7 @@ public class ETCStorageHelperUploadService : ISharePointUploader
             var libraryName = SharePointSettings.Get(configuration, "LibraryName") ?? "Documents";
             _watchPath = configuration.GetValue<string>("FileWatcher:WatchPath")
                 ?? throw new InvalidOperationException("FileWatcher:WatchPath configuration is required");
+            _folderPath = SharePointSettings.Get(configuration, "FolderPath");
             _uploadTimeout = TimeSpan.FromMinutes(Math.Max(1, configuration.GetValue("FileWatcher:UploadTimeoutMinutes", 5)));
 
             if (string.IsNullOrEmpty(tenantId) || string.IsNullOrEmpty(clientId) ||
@@ -63,6 +65,7 @@ public class ETCStorageHelperUploadService : ISharePointUploader
             _logger.LogInformation("ETCStorageHelper uploader initialized with compliance logging");
             _logger.LogInformation("Site URL: {SiteUrl}", _site.SiteUrl);
             _logger.LogInformation("Library: {LibraryName}", _site.LibraryName);
+            _logger.LogInformation("FolderPath prefix: {FolderPath}", _folderPath ?? "(none)");
         }
         catch (Exception ex)
         {
@@ -80,7 +83,7 @@ public class ETCStorageHelperUploadService : ISharePointUploader
             throw new FileNotFoundException($"File to upload does not exist: {localFilePath}");
         }
 
-        var sharePointPath = SharePointPathMapper.GetSharePointPath(_watchPath, localFilePath);
+        var sharePointPath = SharePointPathMapper.GetSharePointPath(_watchPath, localFilePath, _folderPath);
         try
         {
             _logger.LogInformation("Starting upload of file: {FilePath}", localFilePath);
@@ -134,7 +137,7 @@ public class ETCStorageHelperUploadService : ISharePointUploader
 
     public async Task<bool> RemoteFileExistsAsync(string localFilePath, CancellationToken cancellationToken = default)
     {
-        var sharePointPath = SharePointPathMapper.GetSharePointPath(_watchPath, localFilePath);
+        var sharePointPath = SharePointPathMapper.GetSharePointPath(_watchPath, localFilePath, _folderPath);
         try
         {
             return await ETCFileAsync.ExistsAsync(sharePointPath, _site);

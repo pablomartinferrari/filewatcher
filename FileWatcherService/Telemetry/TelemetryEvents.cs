@@ -15,6 +15,7 @@ public static class TelemetryEvents
     public const string SkippedFolder = "FileWatcherSkippedFolder";
     public const string SkippedFolderRecovered = "FileWatcherSkippedFolderRecovered";
     public const string ReconcileSkippedFolders = "FileWatcherReconcileSkippedFolders";
+    public const string ReconcileSummary = "FileWatcherReconcileSummary";
 
     public static readonly EventId HeartbeatId = new(1000, Heartbeat);
     public static readonly EventId AuthFailureId = new(2001, SharePointAuthFailure);
@@ -24,4 +25,5 @@ public static class TelemetryEvents
     public static readonly EventId SkippedFolderId = new(4001, SkippedFolder);
     public static readonly EventId SkippedFolderRecoveredId = new(4002, SkippedFolderRecovered);
     public static readonly EventId ReconcileSkippedFoldersId = new(4000, ReconcileSkippedFolders);
+    public static readonly EventId ReconcileSummaryId = new(4003, ReconcileSummary);
 }

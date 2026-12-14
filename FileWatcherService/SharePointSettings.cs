@@ -45,6 +45,7 @@ public static class SharePointSettings
         "ClientSecret" => "ETCStorage.Commercial.ClientSecret",
         "SiteUrl" => "ETCStorage.Commercial.SiteUrl",
         "LibraryName" => "ETCStorage.Commercial.LibraryName",
+        "FolderPath" => "ETCStorage.Commercial.FolderPath",
         _ => $"ETCStorage.Commercial.{jsonKey}"
     };
 }

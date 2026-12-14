@@ -45,21 +45,34 @@ public sealed class ReconciliationService : BackgroundService
 
     internal async Task ReconcileAsync(CancellationToken cancellationToken)
     {
+        var instance = _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName;
+        var discoveredCount = 0;
+        var queuedCount = 0;
+        var skippedCount = 0;
+        var enumeratedCount = 0;
+        var backlog = 0;
+
         try
         {
             if (!Directory.Exists(_options.WatchPath))
             {
-                _logger.LogWarning("Watch directory does not exist during reconcile: {WatchPath}", _options.WatchPath);
-                return;
+                _logger.LogWarning(
+                    "Watch directory does not exist during reconcile: {WatchPath}. Still attempting enumeration (UNC Directory.Exists can be wrong).",
+                    _options.WatchPath);
             }
 
             var discovered = FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories);
+            discoveredCount = discovered.Files.Count;
+            skippedCount = discovered.SkippedFolders.Count;
+            enumeratedCount = discovered.EnumeratedFolders.Count;
             ReportSkippedFolders(discovered);
+
             using (_ledger.BeginBulkUpdate())
             {
                 foreach (var file in discovered.Files)
                 {
-                    var spPath = SharePointPathMapper.GetSharePointPath(_options.WatchPath, file.FullPath);
+                    var spPath = SharePointPathMapper.GetSharePointPath(
+                        _options.WatchPath, file.FullPath, _options.SharePointFolderPath);
                     _ledger.MarkSeen(file.FullPath, file.Size, new DateTimeOffset(file.LastWriteUtc, TimeSpan.Zero), spPath);
                 }
             }
@@ -69,41 +82,65 @@ public sealed class ReconciliationService : BackgroundService
                 _ledger,
                 DateTime.UtcNow,
                 _options.MaxBackoffSeconds);
+            queuedCount = needed.Count;
 
-            var backlog = FolderReconciler.CountPendingBacklog(discovered.Files, _ledger);
+            backlog = FolderReconciler.CountPendingBacklog(discovered.Files, _ledger);
             _telemetry.BacklogCount = backlog;
             _telemetry.HydrateFromLedger(_ledger);
 
-            _logger.LogInformation(
-                "Reconciliation scan found {Discovered} files, {Needed} needing upload, backlog={Backlog}, skippedFolders={SkippedCount}. Last success: {LastSuccess} ({LastFile})",
-                discovered.Files.Count,
-                needed.Count,
-                backlog,
-                discovered.SkippedFolders.Count,
-                _ledger.LastSuccessfulUploadUtc,
-                _ledger.LastSuccessfulFile);
+            if (discoveredCount == 0)
+            {
+                _logger.LogWarning(
+                    "{EventName} instance={Instance} discovered={Discovered} queued={Queued} enumeratedFolders={Enumerated} skippedFolders={Skipped} watchPath={WatchPath}. Empty discovery — check share permissions, DFS/reparse subfolders, and whether the service account can list the UNC path.",
+                    TelemetryEvents.ReconcileSummary,
+                    instance,
+                    discoveredCount,
+                    queuedCount,
+                    enumeratedCount,
+                    skippedCount,
+                    _options.WatchPath);
+            }
+            else
+            {
+                _logger.LogInformation(
+                    "Reconciliation scan found {Discovered} files, {Needed} needing upload, backlog={Backlog}, skippedFolders={SkippedCount}. Last success: {LastSuccess} ({LastFile})",
+                    discoveredCount,
+                    queuedCount,
+                    backlog,
+                    skippedCount,
+                    _ledger.LastSuccessfulUploadUtc,
+                    _ledger.LastSuccessfulFile);
+            }
 
-            if (needed.Count == 0)
-                return;
-
-            await _coordinator.ProcessManyAsync(needed, cancellationToken);
-
-            _telemetry.BacklogCount = FolderReconciler.CountPendingBacklog(
-                FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories).Files,
-                _ledger);
-
-            _logger.LogInformation(
-                "Reconciliation finished. Remaining backlog={Backlog}. Last success: {LastSuccess}",
-                _telemetry.BacklogCount,
-                _ledger.LastSuccessfulUploadUtc);
+            if (needed.Count > 0)
+            {
+                await _coordinator.ProcessManyAsync(needed, cancellationToken);
+                _telemetry.BacklogCount = FolderReconciler.CountPendingBacklog(
+                    FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories).Files,
+                    _ledger);
+                backlog = (int)_telemetry.BacklogCount;
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            return;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Reconciliation run failed.");
         }
+
+        _logger.LogWarning(
+            TelemetryEvents.ReconcileSummaryId,
+            "{EventName} instance={Instance} discovered={Discovered} queued={Queued} backlog={Backlog} skippedFolders={Skipped} enumeratedFolders={Enumerated} watchPath={WatchPath}",
+            TelemetryEvents.ReconcileSummary,
+            instance,
+            discoveredCount,
+            queuedCount,
+            backlog,
+            skippedCount,
+            enumeratedCount,
+            _options.WatchPath);
     }
 
     private void ReportSkippedFolders(DiscoveryResult discovery)

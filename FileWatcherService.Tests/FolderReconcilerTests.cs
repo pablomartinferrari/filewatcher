@@ -101,22 +101,33 @@ public sealed class FolderReconcilerTests : IDisposable
     }
 
     [Fact]
-    public void Discover_DoesNotFollowReparsePoints()
+    public void Discover_FollowsDirectoryTaggedAsReparsePoint()
     {
         File.WriteAllText(Path.Combine(_dir, "root.pdf"), "a");
         var real = Path.Combine(_dir, "real");
         Directory.CreateDirectory(real);
         File.WriteAllText(Path.Combine(real, "inside.pdf"), "x");
-        var link = Path.Combine(_dir, "link");
 
-        var listing = new ReparseChildListing(link);
+        var listing = new ForceReparseListing(real);
         var result = FolderReconciler.Discover(_dir, includeSubdirectories: true, listing);
 
         var names = result.Files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
         Assert.Equal(new[] { "inside.pdf", "root.pdf" }, names);
-        Assert.Empty(result.SkippedFolders);
-        Assert.DoesNotContain(result.EnumeratedFolders, p => string.Equals(
-            Path.GetFullPath(p), Path.GetFullPath(link), StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(result.EnumeratedFolders, p => string.Equals(
+            Path.GetFullPath(p), Path.GetFullPath(real), StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Discover_IncludesFilesOlderThanNow_NoTimeCutoff()
+    {
+        var old = Path.Combine(_dir, "old.pdf");
+        File.WriteAllText(old, "a");
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-30));
+        File.SetCreationTimeUtc(old, DateTime.UtcNow.AddDays(-30));
+
+        var result = FolderReconciler.Discover(_dir, includeSubdirectories: false);
+        Assert.Contains(result.Files, f => string.Equals(
+            Path.GetFullPath(f.FullPath), Path.GetFullPath(old), StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -285,35 +296,25 @@ public sealed class FolderReconcilerTests : IDisposable
             string.Equals(Path.GetFullPath(path), _target, StringComparison.OrdinalIgnoreCase);
     }
 
-    private sealed class ReparseChildListing : IDirectoryListing
+    private sealed class ForceReparseListing : IDirectoryListing
     {
         private readonly string _reparse;
         private readonly IDirectoryListing _inner = FileSystemDirectoryListing.Instance;
 
-        public ReparseChildListing(string reparse) => _reparse = Path.GetFullPath(reparse);
+        public ForceReparseListing(string reparse) => _reparse = Path.GetFullPath(reparse);
 
         public bool DirectoryExists(string path) => _inner.DirectoryExists(path);
 
         public IEnumerable<string> EnumerateFiles(string path) => _inner.EnumerateFiles(path);
 
-        public IEnumerable<string> EnumerateDirectories(string path)
-        {
-            var dirs = _inner.EnumerateDirectories(path).ToList();
-            if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(Directory.GetParent(_reparse)!.FullName),
-                    StringComparison.OrdinalIgnoreCase)
-                && dirs.All(d => !string.Equals(Path.GetFullPath(d), _reparse, StringComparison.OrdinalIgnoreCase)))
-            {
-                dirs.Add(_reparse);
-            }
-
-            return dirs;
-        }
+        public IEnumerable<string> EnumerateDirectories(string path) => _inner.EnumerateDirectories(path);
 
         public FileAttributes GetAttributes(string path)
         {
+            var attrs = _inner.GetAttributes(path);
             if (string.Equals(Path.GetFullPath(path), _reparse, StringComparison.OrdinalIgnoreCase))
-                return FileAttributes.Directory | FileAttributes.ReparsePoint;
-            return _inner.GetAttributes(path);
+                return attrs | FileAttributes.ReparsePoint;
+            return attrs;
         }
     }
 }

@@ -89,7 +89,8 @@ public sealed class UploadCoordinator
         }
 
         var lastWrite = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
-        var sharePointPath = SharePointPathMapper.GetSharePointPath(_options.WatchPath, filePath);
+        var sharePointPath = SharePointPathMapper.GetSharePointPath(
+            _options.WatchPath, filePath, _options.SharePointFolderPath);
         _ledger.MarkSeen(filePath, info.Length, lastWrite, sharePointPath);
 
         if (_ledger.IsUploadedAndUnchanged(filePath, info.Length, lastWrite))

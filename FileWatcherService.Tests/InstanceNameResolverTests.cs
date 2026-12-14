@@ -76,5 +76,27 @@ public sealed class SharePointSettingsTests
         Assert.Equal("from-legacy", SharePointSettings.Get(config, "ClientSecret"));
         Assert.Equal("ETCStorage.Commercial.ClientSecret", SharePointSettings.LegacyKey("ClientSecret"));
         Assert.Equal("ETCStorage.Commercial.TenantId", SharePointSettings.LegacyKey("TenantId"));
+        Assert.Equal("ETCStorage.Commercial.FolderPath", SharePointSettings.LegacyKey("FolderPath"));
+    }
+
+    [Fact]
+    public void FolderPath_PrefersSharePointJson_ThenLegacyKey()
+    {
+        var json = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["SharePoint:FolderPath"] = "ETL",
+                ["ETCStorage.Commercial.FolderPath"] = "legacy"
+            })
+            .Build();
+        Assert.Equal("ETL", SharePointSettings.Get(json, "FolderPath"));
+
+        var legacy = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ETCStorage.Commercial.FolderPath"] = "legacy"
+            })
+            .Build();
+        Assert.Equal("legacy", SharePointSettings.Get(legacy, "FolderPath"));
     }
 }

@@ -16,21 +16,16 @@ public sealed class FileSystemDirectoryListing : IDirectoryListing
 {
     public static readonly FileSystemDirectoryListing Instance = new();
 
-    private static readonly EnumerationOptions EntryOptions = new()
-    {
-        RecurseSubdirectories = false,
-        IgnoreInaccessible = false,
-        AttributesToSkip = FileAttributes.None,
-        ReturnSpecialDirectories = false
-    };
-
     public bool DirectoryExists(string path) => Directory.Exists(path);
 
+    // Classic overloads (not EnumerationOptions): include hidden/system and DFS/reparse
+    // children. EnumerationOptions defaults skip ReparsePoint, which hid person folders
+    // on \\etlrom-dc1\lab\Scans while FileSystemWatcher still saw live files there.
     public IEnumerable<string> EnumerateFiles(string path) =>
-        Directory.EnumerateFiles(path, "*", EntryOptions);
+        Directory.EnumerateFiles(path, "*", SearchOption.TopDirectoryOnly);
 
     public IEnumerable<string> EnumerateDirectories(string path) =>
-        Directory.EnumerateDirectories(path, "*", EntryOptions);
+        Directory.EnumerateDirectories(path, "*", SearchOption.TopDirectoryOnly);
 
     public FileAttributes GetAttributes(string path) => File.GetAttributes(path);
 }
