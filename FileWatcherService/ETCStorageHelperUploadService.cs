@@ -25,11 +25,11 @@ public class ETCStorageHelperUploadService : ISharePointUploader
 
         try
         {
-            var tenantId = configuration.GetValue<string>("SharePoint:TenantId");
-            var clientId = configuration.GetValue<string>("SharePoint:ClientId");
-            var clientSecret = configuration.GetValue<string>("SharePoint:ClientSecret");
-            var siteUrl = configuration.GetValue<string>("SharePoint:SiteUrl");
-            var libraryName = configuration.GetValue<string>("SharePoint:LibraryName") ?? "Documents";
+            var tenantId = SharePointSettings.Get(configuration, "TenantId");
+            var clientId = SharePointSettings.Get(configuration, "ClientId");
+            var clientSecret = SharePointSettings.Get(configuration, "ClientSecret");
+            var siteUrl = SharePointSettings.Get(configuration, "SiteUrl");
+            var libraryName = SharePointSettings.Get(configuration, "LibraryName") ?? "Documents";
             _watchPath = configuration.GetValue<string>("FileWatcher:WatchPath")
                 ?? throw new InvalidOperationException("FileWatcher:WatchPath configuration is required");
             _uploadTimeout = TimeSpan.FromMinutes(Math.Max(1, configuration.GetValue("FileWatcher:UploadTimeoutMinutes", 5)));

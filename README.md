@@ -2,7 +2,7 @@
 
 A Windows Service that monitors a scanner output folder and automatically uploads new files to SharePoint through ETCStorageHelper (Microsoft Graph).
 
-**Installing or upgrading tonight?** See **[docs/operations.md](docs/operations.md)** for install/upgrade steps, Application Insights, ready-to-paste KQL alerts, Azure Arc, and secret rotation.
+**Installing or upgrading tonight?** See **[docs/operations.md](docs/operations.md)** for install/upgrade, deploying into an existing service folder (`deploy-to-existing.ps1`), two instances on ETCROM-FILE2016, Application Insights, KQL alerts, Azure Arc, and secret rotation.
 
 ## Overview
 

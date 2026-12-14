@@ -13,7 +13,14 @@ public sealed class FileWatcherOptions
     public int FileWriteDelayMs { get; set; } = 5000;
 
     /// <summary>
-    /// JSON ledger path. Empty uses %ProgramData%\FileWatcherService\ledger.json.
+    /// Distinguishes this copy in App Insights (cloud_RoleInstance / instance dimension).
+    /// Empty uses the Windows service name when available, otherwise "default".
+    /// </summary>
+    public string? InstanceName { get; set; }
+
+    /// <summary>
+    /// JSON ledger path. Empty uses %ProgramData%\FileWatcherService\&lt;instance&gt;\ledger.json.
+    /// Each running copy on the same server must use its own ledger file.
     /// </summary>
     public string? LedgerPath { get; set; }
 

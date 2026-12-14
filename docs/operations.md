@@ -2,11 +2,11 @@
 
 This service runs on an on-prem Windows file server. It watches a scanner folder, uploads files to SharePoint through ETCStorageHelper (Microsoft Graph, app-only client secret), and reports health to Azure Application Insights so you do not need to VPN in to see whether uploads are working.
 
-**Tonight:** follow [Install or upgrade tonight](#install-or-upgrade-tonight), then [Create Application Insights and set the connection string](#create-application-insights-and-set-the-connection-string) and [Alert queries](#alert-queries). Optional: [Azure Arc](#optional-onboard-the-server-to-azure-arc) and [Secret rotation](#secret-rotation).
+**Tonight on ETCROM-FILE2016:** merge the keys in [Two instances](#two-instances-on-etcrom-file2016), then [deploy into each existing folder](#deploy-into-an-existing-service-folder). Then [Application Insights](#create-application-insights-and-set-the-connection-string) and [per-instance alerts](#alert-queries).
 
 ## What changed (behavior)
 
-- A durable **ledger** of files seen/uploaded/failed is stored on disk (`%ProgramData%\FileWatcherService\ledger.json` by default). The last successful file, timestamps, and errors survive restarts.
+- A durable **ledger** of files seen/uploaded/failed is stored on disk (`%ProgramData%\FileWatcherService\<instance>\ledger.json` by default). The last successful file, timestamps, and errors survive restarts. Each copy on the same server needs its own ledger and `InstanceName`.
 - On **startup** and every **15 minutes** (configurable) the service reconciles the watch folder against the ledger and uploads anything missing or failed. Files already marked uploaded (same size and last-write time) are not re-uploaded.
 - Uploads use **bounded concurrency** (default 2) with exponential backoff so a large backlog does not overwhelm Graph.
 - Optional `SkipIfExistsInSharePoint` checks Graph before uploading.
@@ -16,6 +16,82 @@ This service runs on an on-prem Windows file server. It watches a scanner folder
 - The Windows service is **delayed-auto** and **restarts on failure**.
 
 Do **not** use `SharePointUploader.cs` / `UploaderType: DirectAPI` for production. SharePoint rejects app-only client secrets on that REST path. Keep `UploaderType` as `ETCStorageHelper`.
+
+Production on **ETCROM-FILE2016** runs **two copies** of this service. They share one Application Insights resource, so each copy **must** have its own `FileWatcher:InstanceName` and `FileWatcher:LedgerPath`. See [Two instances on ETCROM-FILE2016](#two-instances-on-etcrom-file2016).
+
+---
+
+## Two instances on ETCROM-FILE2016
+
+| Windows service name | Folder | Watch path | Set `InstanceName` to |
+|---|---|---|---|
+| `FileWatcherService` | `C:\FileWatcher` | `\\etcrom-file2016\data\Scanned Documents` | `FileWatcherService` |
+| `LabScannerSharepointExport` | `C:\migration\publish` | `\\etlrom-dc1\lab\Scans` | `LabScannerSharepointExport` |
+
+Deploy **into those existing folders**. Do not run `install-service.ps1` against them — that script recreates a service and can change `binPath`. Use [Deploy into an existing service folder](#deploy-into-an-existing-service-folder).
+
+Each instance must have its own ledger, for example:
+
+- `C:\ProgramData\FileWatcherService\FileWatcherService\ledger.json`
+- `C:\ProgramData\FileWatcherService\LabScannerSharepointExport\ledger.json`
+
+If `LedgerPath` is omitted, the service defaults to `%ProgramData%\FileWatcherService\<InstanceName>\ledger.json`. Still set it explicitly so the two copies cannot share a file.
+
+### Keys to add to each existing `appsettings.json`
+
+Merge these into the **existing** file (do not replace the whole file). Keep `WatchPath`, `UploaderType`, `SiteUrl`, and `LibraryName` as they already are.
+
+```json
+"FileWatcher": {
+  "InstanceName": "FileWatcherService",
+  "LedgerPath": "C:\\ProgramData\\FileWatcherService\\FileWatcherService\\ledger.json"
+},
+"SharePoint": {
+  "ClientSecret": "PASTE_NEW_GRAPH_CLIENT_SECRET_HERE",
+  "ClientSecretExpiryUtc": "2027-12-13T00:00:00Z"
+},
+"ApplicationInsights": {
+  "ConnectionString": "InstrumentationKey=...;IngestionEndpoint=https://..."
+}
+```
+
+For the lab copy, use `"InstanceName": "LabScannerSharepointExport"` and `"LedgerPath": "C:\\ProgramData\\FileWatcherService\\LabScannerSharepointExport\\ledger.json"`.
+
+### Where to paste the new client secret (old vs new keys)
+
+Old installs store scanner settings in `appsettings.json` and Graph secrets in `FileWatcherService.dll.config` (App.config):
+
+| What | Old location | New location this version reads first |
+|---|---|---|
+| Watch folder | `FileWatcher:WatchPath` in `appsettings.json` | same |
+| Uploader | `UploaderType` / `SharePoint:UploaderType` in `appsettings.json` | `SharePoint:UploaderType` (`ETCStorageHelper`) |
+| Site / library | `SiteUrl` / `LibraryName` in `appsettings.json` (sometimes under `SharePoint`) | `SharePoint:SiteUrl`, `SharePoint:LibraryName` |
+| Tenant | `ETCStorage.Commercial.TenantId` in `FileWatcherService.dll.config` | `SharePoint:TenantId` |
+| App (client) ID | `ETCStorage.Commercial.ClientId` in `FileWatcherService.dll.config` | `SharePoint:ClientId` |
+| **Client secret** | **`ETCStorage.Commercial.ClientSecret`** in **`FileWatcherService.dll.config`** | **`SharePoint:ClientSecret`** in **`appsettings.json`** |
+
+Paste the **new** Graph client secret into **`appsettings.json` → `SharePoint:ClientSecret`**. That is the key this version uses for health checks and uploads.
+
+This build also falls back to `ETCStorage.Commercial.ClientSecret` in `FileWatcherService.dll.config` if `SharePoint:ClientSecret` is missing, so an old config still starts. Prefer putting the new secret in `appsettings.json` (`SharePoint:ClientSecret`) so it is obvious on the next rotation. The deploy script **does not overwrite** `appsettings.json`, `ETCStorageHelper.dll`, or `*.dll.config`.
+
+---
+
+## Deploy into an existing service folder
+
+Use this for the two production services. It stops the service, backs up the folder, copies the new self-contained publish output **without** overwriting `appsettings.json`, `ETCStorageHelper.dll`, or `*.dll.config`, applies restart-on-failure / delayed-auto, and starts the service. It does **not** change the logon account or `binPath`.
+
+```powershell
+.\build-and-publish.ps1
+```
+
+Then, as Administrator:
+
+```powershell
+.\deploy-to-existing.ps1 -ServiceName FileWatcherService -TargetDir C:\FileWatcher
+.\deploy-to-existing.ps1 -ServiceName LabScannerSharepointExport -TargetDir C:\migration\publish
+```
+
+A backup is written next to the target, for example `C:\FileWatcher-backup-20261214-170000`. Merge the JSON keys above **before or after** the copy (the script will not touch `appsettings.json`). Restart if you edit config after start: `Restart-Service FileWatcherService`.
 
 ---
 
@@ -53,7 +129,7 @@ Edit **the publish folder’s** `appsettings.json` (not only the source tree cop
 | `SharePoint:ClientSecretExpiryUtc` | Optional, e.g. `2027-06-01T00:00:00Z` so the service can warn 30 days before expiry |
 | `ApplicationInsights:ConnectionString` | From the App Insights resource (see below). Leave `""` if App Insights is not ready; the service still runs. |
 
-New keys are optional; existing `appsettings.json` files keep working with defaults (15-minute catch-up, 2 concurrent uploads, ledger under ProgramData).
+New keys are optional; existing `appsettings.json` files keep working with defaults (15-minute catch-up, 2 concurrent uploads, ledger under ProgramData per instance). Two copies on one server must set `InstanceName` and `LedgerPath` explicitly.
 
 ### 3. First-time install
 
@@ -65,15 +141,9 @@ This creates `FileWatcherService` with **delayed automatic** start and **restart
 
 ### 4. Upgrade (service already installed)
 
-1. Stop the service: `Stop-Service FileWatcherService`
-2. Copy new binaries into the publish folder the service already runs from.
-3. **Keep** the existing `appsettings.json` (merge only new keys you want).
-4. **Do not delete** `%ProgramData%\FileWatcherService\ledger.json` — that is the upload history.
-5. Start with recovery settings reapplied:
+For the two production copies on ETCROM-FILE2016, use `deploy-to-existing.ps1` ([above](#deploy-into-an-existing-service-folder)). Do not use `install-service.ps1` there; it can recreate the service and change `binPath`.
 
-```powershell
-.\install-service.ps1 -Upgrade
-```
+`.\install-service.ps1 -Upgrade` is only for a service whose `binPath` already points at this repo’s publish folder.
 
 ### 5. Confirm it is alive
 
@@ -146,6 +216,8 @@ If no connection string is set, the service logs `Application Insights is not co
 
 Create an **Action group** first, then one **Log search alert** per query on the App Insights / Log Analytics workspace.
 
+All four queries are **per instance**. Two copies share this App Insights resource (`FileWatcherService` and `LabScannerSharepointExport`). `instance` is a custom dimension; OpenTelemetry also sets `cloud_RoleInstance` from `service.instance.id`.
+
 ### Action group that emails a group
 
 1. Azure Portal → **Monitor** → **Action groups** → **Create**.
@@ -159,32 +231,60 @@ When creating each alert rule: scope = the Application Insights resource (or its
 
 Evaluation: **Frequency 5 minutes**, **Period 10 minutes**, unless noted.
 
-### 1. No heartbeat for 10 minutes (Severity 1)
-
-The service emits `FileWatcherHeartbeat` every 60 seconds. If none arrive for 10 minutes, the process is down, the machine is off the network, or telemetry is blocked.
+Helper used in the queries (instance from the log, then cloud role instance):
 
 ```kusto
-traces
-| where timestamp > ago(10m)
-| where message startswith "FileWatcherHeartbeat"
-  or customDimensions.EventName == "FileWatcherHeartbeat"
-| summarize Heartbeats = count()
+extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+```
+
+### 1. No heartbeat for 10 minutes (Severity 1) — per expected instance
+
+Each copy emits `FileWatcherHeartbeat` every 60 seconds. This alert fires when **any listed instance** sends no heartbeat for 10 minutes (one copy down, the other still healthy).
+
+A missing-heartbeat query **cannot** detect an instance that **never** reported (wrong `InstanceName`, no connection string, or never started). Keep the `expected` list in sync with production. On ETCROM-FILE2016 that is:
+
+```kusto
+let expected = datatable(instance:string) [
+    "FileWatcherService",
+    "LabScannerSharepointExport"
+];
+expected
+| join kind=leftouter (
+    traces
+    | where timestamp > ago(10m)
+    | where message startswith "FileWatcherHeartbeat"
+       or customDimensions.EventName == "FileWatcherHeartbeat"
+    | extend instance = coalesce(
+        tostring(customDimensions.instance),
+        tostring(customDimensions.Instance),
+        extract(@"instance=([^\s]+)", 1, message),
+        cloud_RoleInstance,
+        "unknown")
+    | summarize Heartbeats = count() by instance
+) on instance
+| extend Heartbeats = coalesce(Heartbeats, 0)
 | where Heartbeats == 0
+| project instance, Heartbeats
 ```
 
-Alert logic: **Number of results greater than 0** (the query only returns a row when heartbeats are missing).  
-If your portal requires a threshold on a metric, use:
+Alert logic: **Number of results greater than 0** (one row per silent expected instance). Frequency 5 minutes, period 10 minutes.
+
+After deploy, confirm both names appear:
 
 ```kusto
 traces
-| where timestamp > ago(10m)
+| where timestamp > ago(30m)
 | where message startswith "FileWatcherHeartbeat"
-| summarize Heartbeats = count()
+| extend instance = coalesce(tostring(customDimensions.instance), cloud_RoleInstance, "unknown")
+| summarize Heartbeats = count() by instance
 ```
 
-Alert when **Heartbeats is less than 1**. Set **Evaluation frequency** 5 minutes, **Period** 10 minutes. Enable **Mute actions** if you like after the first fire until data returns.
-
-### 2. Auth failures / expired secret (Severity 0)
+### 2. Auth failures / expired secret (Severity 0) — per instance
 
 ```kusto
 traces
@@ -192,47 +292,64 @@ traces
 | where message startswith "SharePointAuthFailure"
    or customDimensions.EventName == "SharePointAuthFailure"
    or message has "AADSTS7000222"
-| project timestamp, message, severityLevel, customDimensions
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+| project timestamp, instance, message, severityLevel, customDimensions
 ```
 
 Alert when **Number of results greater than 0**.  
-`AADSTS7000222` means the **client secret is expired**. Rotate it ([Secret rotation](#secret-rotation)) and restart the service.
+`AADSTS7000222` means the **client secret is expired** on that instance. Rotate it ([Secret rotation](#secret-rotation)) and restart **that** service.
 
-### 3. Upload failures above a threshold (Severity 2)
+### 3. Upload failures above a threshold (Severity 2) — per instance
 
 ```kusto
 traces
 | where timestamp > ago(15m)
 | where message startswith "FileWatcherUploadFailure"
    or customDimensions.EventName == "FileWatcherUploadFailure"
-| summarize Failures = count()
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+| summarize Failures = count() by instance
 | where Failures > 10
 ```
 
-Alert when **Number of results greater than 0** (the `where Failures > 10` already thresholds). Adjust `10` if the scanner is bursty. Period 15 minutes.
+Alert when **Number of results greater than 0**. Adjust `10` if one scanner is bursty. Period 15 minutes.
 
-Equivalent metric alert: `filewatcher.files.upload_failures` **greater than 10** in 15 minutes.
+Equivalent metric: `filewatcher.files.upload_failures` split by dimension `instance`.
 
-### 4. Backlog not decreasing (Severity 2)
-
-Heartbeats include `backlog=`. This query fires when the backlog stays high and is not shrinking.
+### 4. Backlog not decreasing (Severity 2) — per instance
 
 ```kusto
 traces
 | where timestamp > ago(45m)
 | where message startswith "FileWatcherHeartbeat"
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
 | extend Backlog = toint(extract(@"backlog=([0-9]+)", 1, message))
 | summarize
     MinBacklog = min(Backlog),
     MaxBacklog = max(Backlog),
     LastBacklog = arg_max(timestamp, Backlog).Backlog
+    by instance
 | where LastBacklog > 20 and LastBacklog >= MinBacklog
 ```
 
 Alert when **Number of results greater than 0**. Period **45 minutes**, frequency **15 minutes**.  
-Interpretation: there are still more than 20 pending files, and the backlog did not drop during the window (catch-up stuck: auth, Graph throttling, or files locked).
+Interpretation: that instance still has more than 20 pending files, and its backlog did not drop (auth, Graph throttling, or locked files).
 
-You can also chart `filewatcher.backlog.count` in Metrics.
+You can also chart `filewatcher.backlog.count` split by `instance`.
 
 ---
 
@@ -268,10 +385,10 @@ The December outage happened because the Graph **client secret expired** and upl
 
 1. Azure Portal → **Microsoft Entra ID** → **App registrations** → the ETC FileWatcher / Graph app (`ClientId` in appsettings).
 2. **Certificates & secrets** → **New client secret**. Description: `filewatcher-YYYY-MM`. Copy the **Value** immediately. Set expiry (12 or 24 months).
-3. On the file server, stop the service: `Stop-Service FileWatcherService`
-4. Edit publish `appsettings.json` → `SharePoint:ClientSecret` to the new value. Set `SharePoint:ClientSecretExpiryUtc` to the secret’s expiry (`2027-12-13T00:00:00Z` style).
-5. `Start-Service FileWatcherService`
-6. Confirm `SharePointHealthCheckOk` in Event Log / App Insights and that `FileWatcherHeartbeat` shows a shrinking backlog.
+3. On the file server, stop **that** instance (`Stop-Service FileWatcherService` or `Stop-Service LabScannerSharepointExport`).
+4. Edit that instance’s `appsettings.json` → `SharePoint:ClientSecret`. Set `SharePoint:ClientSecretExpiryUtc` to the secret’s expiry (`2027-12-13T00:00:00Z` style). Do not rely only on `ETCStorage.Commercial.ClientSecret` in `FileWatcherService.dll.config`.
+5. Start that service again.
+6. Confirm `SharePointHealthCheckOk` in Event Log / App Insights and that `FileWatcherHeartbeat` shows a shrinking backlog for that `instance`.
 7. After uploads succeed, **delete the old secret** in Entra ID so it cannot be reused.
 
 Do not put the secret in git, email, or this repo’s `App.config` (keep `YOUR_CLIENT_SECRET_HERE`).
@@ -302,7 +419,8 @@ All keys are optional except the ones you already use. Defaults apply when omitt
 
 | Key | Default | Purpose |
 |---|---|---|
-| `FileWatcher:LedgerPath` | `%ProgramData%\FileWatcherService\ledger.json` | Durable tracking file |
+| `FileWatcher:InstanceName` | Windows service name, else `default` | App Insights `cloud_RoleInstance` / `instance` |
+| `FileWatcher:LedgerPath` | `%ProgramData%\FileWatcherService\<instance>\ledger.json` | Durable tracking file (**unique per copy**) |
 | `FileWatcher:ReconcileIntervalMinutes` | `15` | Catch-up scan |
 | `FileWatcher:MaxConcurrentUploads` | `2` | Backlog throttle |
 | `FileWatcher:MaxRetryAttempts` | `10` | Live lock retries before catch-up takes over |

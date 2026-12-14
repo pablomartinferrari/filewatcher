@@ -222,12 +222,14 @@ public sealed class FileLedger : IDisposable
         return Math.Abs((left - right).TotalSeconds) < 2;
     }
 
-    public static string ResolveDefaultPath()
+    public static string ResolveDefaultPath(string? instanceName = null)
     {
         var root = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
         if (string.IsNullOrWhiteSpace(root))
             root = System.IO.Path.GetTempPath();
-        return System.IO.Path.Combine(root, "FileWatcherService", "ledger.json");
+        var instanceFolder = InstanceNameResolver.SanitizeFolderName(
+            string.IsNullOrWhiteSpace(instanceName) ? InstanceNameResolver.DefaultInstanceName : instanceName);
+        return System.IO.Path.Combine(root, "FileWatcherService", instanceFolder, "ledger.json");
     }
 
     private FileLedgerEntry GetOrCreate(string filePath)

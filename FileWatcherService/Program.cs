@@ -14,7 +14,18 @@ builder.Services.AddWindowsService(options =>
 });
 
 builder.Services.Configure<FileWatcherOptions>(builder.Configuration.GetSection(FileWatcherOptions.SectionName));
-builder.AddFileWatcherTelemetry();
+
+var instanceName = InstanceNameResolver.Resolve(
+    builder.Configuration["FileWatcher:InstanceName"],
+    InstanceNameResolver.TryGetWindowsServiceName);
+builder.Services.AddSingleton(new FileWatcherInstance(instanceName));
+builder.Services.PostConfigure<FileWatcherOptions>(options =>
+{
+    if (string.IsNullOrWhiteSpace(options.InstanceName))
+        options.InstanceName = instanceName;
+});
+Console.WriteLine($"File watcher instance: {instanceName}");
+builder.AddFileWatcherTelemetry(instanceName);
 
 builder.Services.AddHttpClient("SharePointGraph", client =>
 {
@@ -34,7 +45,7 @@ builder.Services.AddSingleton<FileLedger>(sp =>
     var options = sp.GetRequiredService<IOptions<FileWatcherOptions>>().Value;
     var logger = sp.GetRequiredService<ILogger<FileLedger>>();
     var path = string.IsNullOrWhiteSpace(options.LedgerPath)
-        ? FileLedger.ResolveDefaultPath()
+        ? FileLedger.ResolveDefaultPath(options.InstanceName)
         : options.LedgerPath;
     var ledger = new FileLedger(path, logger);
     ledger.Load();

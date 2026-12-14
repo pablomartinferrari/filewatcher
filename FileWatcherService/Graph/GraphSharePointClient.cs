@@ -27,11 +27,11 @@ public sealed class GraphSharePointClient
     {
         _httpClient = httpClient;
         _logger = logger;
-        _tenantId = configuration["SharePoint:TenantId"] ?? string.Empty;
-        _clientId = configuration["SharePoint:ClientId"] ?? string.Empty;
-        _clientSecret = configuration["SharePoint:ClientSecret"] ?? string.Empty;
-        _siteUrl = configuration["SharePoint:SiteUrl"] ?? string.Empty;
-        _libraryName = configuration["SharePoint:LibraryName"] ?? "Documents";
+        _tenantId = SharePointSettings.Get(configuration, "TenantId") ?? string.Empty;
+        _clientId = SharePointSettings.Get(configuration, "ClientId") ?? string.Empty;
+        _clientSecret = SharePointSettings.Get(configuration, "ClientSecret") ?? string.Empty;
+        _siteUrl = SharePointSettings.Get(configuration, "SiteUrl") ?? string.Empty;
+        _libraryName = SharePointSettings.Get(configuration, "LibraryName") ?? "Documents";
     }
 
     public bool IsConfigured =>

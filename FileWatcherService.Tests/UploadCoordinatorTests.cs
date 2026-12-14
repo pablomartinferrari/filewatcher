@@ -105,7 +105,7 @@ public sealed class UploadCoordinatorTests : IDisposable
         var ledger = new FileLedger(Path.Combine(_dir, "ledger.json"), NullLogger<FileLedger>.Instance);
         ledger.Load();
         var telemetry = new TelemetryState();
-        var metrics = new FileWatcherMetrics(telemetry);
+        var metrics = new FileWatcherMetrics(telemetry, "test");
         var uploader = new FakeUploader();
         var options = Options.Create(new FileWatcherOptions
         {

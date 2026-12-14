@@ -43,7 +43,8 @@ public class FileWatcher : BackgroundService
             InitializeFileWatcher();
 
             _logger.LogInformation(
-                "File watcher started. Monitoring: {WatchPath}, IncludeSubdirs: {IncludeSubdirs}",
+                "File watcher started. instance={Instance} Monitoring: {WatchPath}, IncludeSubdirs: {IncludeSubdirs}",
+                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
                 _options.WatchPath, _options.IncludeSubdirectories);
 
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
