@@ -7,6 +7,7 @@ public sealed class TelemetryState
 {
     private static readonly DateTimeOffset ProcessStartUtc = DateTimeOffset.UtcNow;
     private long _backlogCount;
+    private long _skippedFolderCount;
 
     public DateTimeOffset? LastSuccessUtc { get; private set; }
     public string? LastSuccessFile { get; private set; }
@@ -21,6 +22,12 @@ public sealed class TelemetryState
     {
         get => Interlocked.Read(ref _backlogCount);
         set => Interlocked.Exchange(ref _backlogCount, value);
+    }
+
+    public long SkippedFolderCount
+    {
+        get => Interlocked.Read(ref _skippedFolderCount);
+        set => Interlocked.Exchange(ref _skippedFolderCount, value);
     }
 
     public double SecondsSinceLastSuccess

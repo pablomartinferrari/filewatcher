@@ -46,6 +46,11 @@ public sealed class FileWatcherMetrics : IDisposable
             () => new Measurement<long>((long)state.SecondsSinceLastSuccess, _instanceTag),
             unit: "s",
             description: "Seconds since the last successful upload");
+        _meter.CreateObservableGauge(
+            "filewatcher.reconcile.skipped_folders",
+            () => new Measurement<long>(state.SkippedFolderCount, _instanceTag),
+            unit: "{folder}",
+            description: "Folders skipped during reconcile because they were inaccessible");
     }
 
     public void RecordUploaded() => _uploaded.Add(1, _instanceTag);

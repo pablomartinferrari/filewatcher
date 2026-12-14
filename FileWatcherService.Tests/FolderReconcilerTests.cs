@@ -32,8 +32,8 @@ public sealed class FolderReconcilerTests : IDisposable
         if (OperatingSystem.IsWindows())
         {
             // ACL deny is environment-dependent; still confirm a nested temp tree enumerates.
-            var files = FolderReconciler.Discover(_dir, includeSubdirectories: true);
-            var names = files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
+            var result = FolderReconciler.Discover(_dir, includeSubdirectories: true);
+            var names = result.Files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
             Assert.Equal(new[] { "also.pdf", "secret.pdf", "visible.pdf" }, names);
             return;
         }
@@ -41,15 +41,17 @@ public sealed class FolderReconcilerTests : IDisposable
         File.SetUnixFileMode(locked, UnixFileMode.None);
         try
         {
-            IReadOnlyList<DiscoveredFile>? files = null;
+            DiscoveryResult? result = null;
             var thrown = Record.Exception(() =>
-                files = FolderReconciler.Discover(_dir, includeSubdirectories: true));
+                result = FolderReconciler.Discover(_dir, includeSubdirectories: true));
             Assert.Null(thrown);
-            Assert.NotNull(files);
+            Assert.NotNull(result);
 
-            var names = files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
+            var names = result.Value.Files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
             Assert.Equal(new[] { "also.pdf", "visible.pdf" }, names);
             Assert.DoesNotContain("secret.pdf", names);
+            Assert.Contains(result.Value.SkippedFolders, p => string.Equals(
+                Path.GetFullPath(p), Path.GetFullPath(locked), StringComparison.OrdinalIgnoreCase));
         }
         finally
         {
@@ -57,6 +59,77 @@ public sealed class FolderReconcilerTests : IDisposable
                 locked,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
+    }
+
+    [Fact]
+    public void Discover_RecordsSkippedFolder_WhenListingThrowsUnauthorized()
+    {
+        File.WriteAllText(Path.Combine(_dir, "keep.pdf"), "a");
+        var open = Path.Combine(_dir, "open");
+        Directory.CreateDirectory(open);
+        File.WriteAllText(Path.Combine(open, "nested.tif"), "b");
+        var locked = Path.Combine(_dir, "locked");
+        Directory.CreateDirectory(locked);
+        File.WriteAllText(Path.Combine(locked, "secret.pdf"), "x");
+
+        var listing = new DenyFolderListing(locked);
+        var result = FolderReconciler.Discover(_dir, includeSubdirectories: true, listing);
+
+        var names = result.Files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
+        Assert.Equal(new[] { "keep.pdf", "nested.tif" }, names);
+        Assert.DoesNotContain(result.Files, f => Path.GetFileName(f.FullPath) == "secret.pdf");
+        Assert.Contains(result.SkippedFolders, p => string.Equals(
+            Path.GetFullPath(p), Path.GetFullPath(locked), StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Discover_RecordsSkippedFolder_WhenListingThrowsDirectoryNotFound()
+    {
+        File.WriteAllText(Path.Combine(_dir, "keep.pdf"), "a");
+        var vanished = Path.Combine(_dir, "vanished");
+        Directory.CreateDirectory(vanished);
+
+        var listing = new ThrowOnFolderListing(vanished, new DirectoryNotFoundException(vanished));
+        var thrown = Record.Exception(() =>
+        {
+            var result = FolderReconciler.Discover(_dir, includeSubdirectories: true, listing);
+            Assert.Contains(result.Files, f => Path.GetFileName(f.FullPath) == "keep.pdf");
+            Assert.Contains(result.SkippedFolders, p => string.Equals(
+                Path.GetFullPath(p), Path.GetFullPath(vanished), StringComparison.OrdinalIgnoreCase));
+        });
+        Assert.Null(thrown);
+    }
+
+    [Fact]
+    public void Discover_DoesNotFollowReparsePoints()
+    {
+        File.WriteAllText(Path.Combine(_dir, "root.pdf"), "a");
+        var real = Path.Combine(_dir, "real");
+        Directory.CreateDirectory(real);
+        File.WriteAllText(Path.Combine(real, "inside.pdf"), "x");
+        var link = Path.Combine(_dir, "link");
+
+        var listing = new ReparseChildListing(link);
+        var result = FolderReconciler.Discover(_dir, includeSubdirectories: true, listing);
+
+        var names = result.Files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
+        Assert.Equal(new[] { "inside.pdf", "root.pdf" }, names);
+        Assert.Empty(result.SkippedFolders);
+        Assert.DoesNotContain(result.EnumeratedFolders, p => string.Equals(
+            Path.GetFullPath(p), Path.GetFullPath(link), StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Discover_TopDirectoryOnly_DoesNotEnterSubfolders()
+    {
+        File.WriteAllText(Path.Combine(_dir, "keep.pdf"), "a");
+        Directory.CreateDirectory(Path.Combine(_dir, "sub"));
+        File.WriteAllText(Path.Combine(_dir, "sub", "nested.tif"), "b");
+
+        var result = FolderReconciler.Discover(_dir, includeSubdirectories: false);
+        var names = result.Files.Select(f => Path.GetFileName(f.FullPath)).ToArray();
+        Assert.Equal(new[] { "keep.pdf" }, names);
+        Assert.Empty(result.SkippedFolders);
     }
 
     [Fact]
@@ -68,10 +141,11 @@ public sealed class FolderReconcilerTests : IDisposable
         Directory.CreateDirectory(Path.Combine(_dir, "sub"));
         File.WriteAllText(Path.Combine(_dir, "sub", "nested.tif"), "b");
 
-        var files = FolderReconciler.Discover(_dir, includeSubdirectories: true);
-        var names = files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
+        var result = FolderReconciler.Discover(_dir, includeSubdirectories: true);
+        var names = result.Files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
 
         Assert.Equal(new[] { "keep.pdf", "nested.tif" }, names);
+        Assert.Empty(result.SkippedFolders);
     }
 
     [Fact]
@@ -141,5 +215,105 @@ public sealed class FolderReconcilerTests : IDisposable
         ledger.MarkUploaded(uploaded.FullPath, uploaded.Size, new DateTimeOffset(uploaded.LastWriteUtc, TimeSpan.Zero));
 
         Assert.Equal(1, FolderReconciler.CountPendingBacklog(new[] { uploaded, pending }, ledger));
+    }
+
+    private sealed class DenyFolderListing : IDirectoryListing
+    {
+        private readonly string _deny;
+        private readonly IDirectoryListing _inner = FileSystemDirectoryListing.Instance;
+
+        public DenyFolderListing(string deny) => _deny = Path.GetFullPath(deny);
+
+        public bool DirectoryExists(string path) => _inner.DirectoryExists(path);
+
+        public IEnumerable<string> EnumerateFiles(string path)
+        {
+            if (IsDenied(path))
+                throw new UnauthorizedAccessException(path);
+            return _inner.EnumerateFiles(path);
+        }
+
+        public IEnumerable<string> EnumerateDirectories(string path)
+        {
+            if (IsDenied(path))
+                throw new UnauthorizedAccessException(path);
+            return _inner.EnumerateDirectories(path);
+        }
+
+        public FileAttributes GetAttributes(string path)
+        {
+            if (IsDenied(path))
+                throw new UnauthorizedAccessException(path);
+            return _inner.GetAttributes(path);
+        }
+
+        private bool IsDenied(string path) =>
+            string.Equals(Path.GetFullPath(path), _deny, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class ThrowOnFolderListing : IDirectoryListing
+    {
+        private readonly string _target;
+        private readonly Exception _exception;
+        private readonly IDirectoryListing _inner = FileSystemDirectoryListing.Instance;
+
+        public ThrowOnFolderListing(string target, Exception exception)
+        {
+            _target = Path.GetFullPath(target);
+            _exception = exception;
+        }
+
+        public bool DirectoryExists(string path) => _inner.DirectoryExists(path);
+
+        public IEnumerable<string> EnumerateFiles(string path)
+        {
+            if (IsTarget(path))
+                throw _exception;
+            return _inner.EnumerateFiles(path);
+        }
+
+        public IEnumerable<string> EnumerateDirectories(string path)
+        {
+            if (IsTarget(path))
+                throw _exception;
+            return _inner.EnumerateDirectories(path);
+        }
+
+        public FileAttributes GetAttributes(string path) => _inner.GetAttributes(path);
+
+        private bool IsTarget(string path) =>
+            string.Equals(Path.GetFullPath(path), _target, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class ReparseChildListing : IDirectoryListing
+    {
+        private readonly string _reparse;
+        private readonly IDirectoryListing _inner = FileSystemDirectoryListing.Instance;
+
+        public ReparseChildListing(string reparse) => _reparse = Path.GetFullPath(reparse);
+
+        public bool DirectoryExists(string path) => _inner.DirectoryExists(path);
+
+        public IEnumerable<string> EnumerateFiles(string path) => _inner.EnumerateFiles(path);
+
+        public IEnumerable<string> EnumerateDirectories(string path)
+        {
+            var dirs = _inner.EnumerateDirectories(path).ToList();
+            if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(Directory.GetParent(_reparse)!.FullName),
+                    StringComparison.OrdinalIgnoreCase)
+                && dirs.All(d => !string.Equals(Path.GetFullPath(d), _reparse, StringComparison.OrdinalIgnoreCase)))
+            {
+                dirs.Add(_reparse);
+            }
+
+            return dirs;
+        }
+
+        public FileAttributes GetAttributes(string path)
+        {
+            if (string.Equals(Path.GetFullPath(path), _reparse, StringComparison.OrdinalIgnoreCase))
+                return FileAttributes.Directory | FileAttributes.ReparsePoint;
+            return _inner.GetAttributes(path);
+        }
     }
 }
