@@ -1,21 +1,47 @@
 using FileWatcherService;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 var builder = Host.CreateApplicationBuilder(args);
 
-// Explicitly add JSON configuration
 builder.Configuration.AddJsonFile("appsettings.json", optional: false, reloadOnChange: true);
 
-// Configure Windows Service
 builder.Services.AddWindowsService(options =>
 {
     options.ServiceName = "File Watcher Service";
 });
 
-// Register services
-// Choose uploader implementation based on configuration
+builder.Services.Configure<FileWatcherOptions>(builder.Configuration.GetSection(FileWatcherOptions.SectionName));
+builder.AddFileWatcherTelemetry();
+
+builder.Services.AddHttpClient("SharePointGraph", client =>
+{
+    client.Timeout = TimeSpan.FromMinutes(2);
+});
+builder.Services.AddSingleton<GraphSharePointClient>(sp =>
+{
+    var http = sp.GetRequiredService<IHttpClientFactory>().CreateClient("SharePointGraph");
+    return new GraphSharePointClient(
+        http,
+        sp.GetRequiredService<ILogger<GraphSharePointClient>>(),
+        sp.GetRequiredService<IConfiguration>());
+});
+
+builder.Services.AddSingleton<FileLedger>(sp =>
+{
+    var options = sp.GetRequiredService<IOptions<FileWatcherOptions>>().Value;
+    var logger = sp.GetRequiredService<ILogger<FileLedger>>();
+    var path = string.IsNullOrWhiteSpace(options.LedgerPath)
+        ? FileLedger.ResolveDefaultPath()
+        : options.LedgerPath;
+    var ledger = new FileLedger(path, logger);
+    ledger.Load();
+    sp.GetRequiredService<TelemetryState>().HydrateFromLedger(ledger);
+    return ledger;
+});
+
 var uploaderType = builder.Configuration.GetValue<string>("SharePoint:UploaderType") ?? "DirectAPI";
 if (uploaderType.Equals("ETCStorageHelper", StringComparison.OrdinalIgnoreCase))
 {
@@ -28,7 +54,11 @@ else
     Console.WriteLine("Using Direct API uploader");
 }
 
+builder.Services.AddSingleton<UploadCoordinator>();
 builder.Services.AddHostedService<FileWatcher>();
+builder.Services.AddHostedService<ReconciliationService>();
+builder.Services.AddHostedService<HeartbeatService>();
+builder.Services.AddHostedService<SharePointHealthCheckService>();
 
 var host = builder.Build();
 host.Run();

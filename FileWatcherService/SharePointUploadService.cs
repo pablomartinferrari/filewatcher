@@ -33,13 +33,18 @@ public class SharePointUploadService : ISharePointUploader
             _logger.LogInformation("Section: {Section}", section.Key);
             foreach (var child in section.GetChildren())
             {
-                _logger.LogInformation("  {Key}: {Value}", child.Key, child.Value);
+                var value = child.Key.Contains("Secret", StringComparison.OrdinalIgnoreCase) ||
+                            child.Key.Contains("ConnectionString", StringComparison.OrdinalIgnoreCase)
+                    ? "(redacted)"
+                    : child.Value;
+                _logger.LogInformation("  {Key}: {Value}", child.Key, value);
             }
         }
 
         // Read configuration from appsettings.json and environment variables
         _tenantId = configuration.GetValue<string>("SharePoint:TenantId") ??
-                   Environment.GetEnvironmentVariable("SHAREPOINT_TENANT_ID");
+                   Environment.GetEnvironmentVariable("SHAREPOINT_TENANT_ID") ??
+                   string.Empty;
 
         _logger.LogInformation("TenantId from config: {Value}", configuration.GetValue<string>("SharePoint:TenantId"));
         _logger.LogInformation("TenantId from env: {Value}", Environment.GetEnvironmentVariable("SHAREPOINT_TENANT_ID"));

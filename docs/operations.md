@@ -1,0 +1,327 @@
+# File Watcher Service — install, upgrade, and Azure operations
+
+This service runs on an on-prem Windows file server. It watches a scanner folder, uploads files to SharePoint through ETCStorageHelper (Microsoft Graph, app-only client secret), and reports health to Azure Application Insights so you do not need to VPN in to see whether uploads are working.
+
+**Tonight:** follow [Install or upgrade tonight](#install-or-upgrade-tonight), then [Create Application Insights and set the connection string](#create-application-insights-and-set-the-connection-string) and [Alert queries](#alert-queries). Optional: [Azure Arc](#optional-onboard-the-server-to-azure-arc) and [Secret rotation](#secret-rotation).
+
+## What changed (behavior)
+
+- A durable **ledger** of files seen/uploaded/failed is stored on disk (`%ProgramData%\FileWatcherService\ledger.json` by default). The last successful file, timestamps, and errors survive restarts.
+- On **startup** and every **15 minutes** (configurable) the service reconciles the watch folder against the ledger and uploads anything missing or failed. Files already marked uploaded (same size and last-write time) are not re-uploaded.
+- Uploads use **bounded concurrency** (default 2) with exponential backoff so a large backlog does not overwhelm Graph.
+- Optional `SkipIfExistsInSharePoint` checks Graph before uploading.
+- Logs, traces, and custom metrics go to Application Insights when a connection string is set. If it is empty, the service still runs.
+- A **FileWatcherHeartbeat** event is logged every minute (backlog, last success, last error).
+- A Graph **health check** runs every 5 minutes and logs **SharePointAuthFailure** for expired secrets (`AADSTS7000222`).
+- The Windows service is **delayed-auto** and **restarts on failure**.
+
+Do **not** use `SharePointUploader.cs` / `UploaderType: DirectAPI` for production. SharePoint rejects app-only client secrets on that REST path. Keep `UploaderType` as `ETCStorageHelper`.
+
+---
+
+## Install or upgrade tonight
+
+Run PowerShell **as Administrator** from the repo root.
+
+### 0. Prerequisites
+
+- Windows Server with the scanner share
+- .NET 10 SDK (to build) or a publish folder already produced on a build machine
+- Real `ETCStorageHelper.dll` next to the published exe (copy from `etc-virtual-drive-net10` publish output, same as today)
+- A valid Graph app registration client secret in `appsettings.json` (`SharePoint:ClientSecret`)
+
+### 1. Build
+
+```powershell
+.\build-and-publish.ps1
+```
+
+Output: `FileWatcherService\bin\Release\net10.0\win-x64\publish\`
+
+Copy `ETCStorageHelper.dll` into that publish folder if it is not already there.
+
+### 2. Configure (do this before starting)
+
+Edit **the publish folder’s** `appsettings.json` (not only the source tree copy):
+
+| Setting | What to set tonight |
+|---|---|
+| `FileWatcher:WatchPath` | Scanner output folder (existing value) |
+| `SharePoint:UploaderType` | `ETCStorageHelper` |
+| `SharePoint:TenantId` / `ClientId` / `SiteUrl` / `LibraryName` | Existing ETC values |
+| `SharePoint:ClientSecret` | **New secret** if the previous one expired. Never commit this. |
+| `SharePoint:ClientSecretExpiryUtc` | Optional, e.g. `2027-06-01T00:00:00Z` so the service can warn 30 days before expiry |
+| `ApplicationInsights:ConnectionString` | From the App Insights resource (see below). Leave `""` if App Insights is not ready; the service still runs. |
+
+New keys are optional; existing `appsettings.json` files keep working with defaults (15-minute catch-up, 2 concurrent uploads, ledger under ProgramData).
+
+### 3. First-time install
+
+```powershell
+.\install-service.ps1
+```
+
+This creates `FileWatcherService` with **delayed automatic** start and **restart on failure** (60 seconds, three times, fail count reset daily).
+
+### 4. Upgrade (service already installed)
+
+1. Stop the service: `Stop-Service FileWatcherService`
+2. Copy new binaries into the publish folder the service already runs from.
+3. **Keep** the existing `appsettings.json` (merge only new keys you want).
+4. **Do not delete** `%ProgramData%\FileWatcherService\ledger.json` — that is the upload history.
+5. Start with recovery settings reapplied:
+
+```powershell
+.\install-service.ps1 -Upgrade
+```
+
+### 5. Confirm it is alive
+
+```powershell
+Get-Service FileWatcherService
+Get-WinEvent -LogName Application -MaxEvents 30 | Where-Object { $_.ProviderName -match 'FileWatcher|File Watcher' }
+```
+
+You should see:
+
+- `File watcher started`
+- `Reconciliation scan found …`
+- `FileWatcherHeartbeat backlog=…` about once a minute
+- `SharePointHealthCheckOk` if Graph credentials work, or `SharePointAuthFailure` if the secret is still bad
+
+Catch-up of files missed during the outage starts on the first reconcile (startup). Large backlogs upload a few at a time; watch `backlog=` on the heartbeat.
+
+---
+
+## Create Application Insights and set the connection string
+
+1. Azure Portal → **Create a resource** → **Application Insights**.
+2. Subscription / resource group: use the ETC operations group (create `rg-etc-filesync` if needed).
+3. Name: `appi-etc-filewatcher`.
+4. Region: close to you (for example `Canada Central` or `East US`).
+5. Workspace mode: **Workspace-based** (required for the KQL alerts below). Create or pick a Log Analytics workspace.
+6. Review + create.
+7. Open the resource → **Overview** → copy **Connection string** (`InstrumentationKey=...;IngestionEndpoint=https://...`).
+8. On the file server, paste it into publish `appsettings.json`:
+
+```json
+"ApplicationInsights": {
+  "ConnectionString": "InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://<region>.in.applicationinsights.azure.com/;LiveEndpoint=https://<region>.livediagnostics.monitor.azure.com/"
+}
+```
+
+Alternatively set a machine environment variable (takes effect at process start):
+
+```powershell
+[System.Environment]::SetEnvironmentVariable(
+  "APPLICATIONINSIGHTS_CONNECTION_STRING",
+  "<paste connection string>",
+  "Machine")
+```
+
+9. Restart the service: `Restart-Service FileWatcherService`
+10. In App Insights → **Logs**, wait 2–5 minutes, then run:
+
+```kusto
+traces
+| where message startswith "FileWatcherHeartbeat"
+| order by timestamp desc
+| take 10
+```
+
+If no connection string is set, the service logs `Application Insights is not configured; the service will run without Azure telemetry.` and continues normally.
+
+### Custom metrics (Metrics explorer / KQL `customMetrics`)
+
+| Metric | Meaning |
+|---|---|
+| `filewatcher.files.uploaded` | Successful uploads |
+| `filewatcher.files.upload_failures` | Failed uploads |
+| `filewatcher.backlog.count` | Files not yet successfully uploaded |
+| `filewatcher.upload.seconds_since_last_success` | Freshness of the last success |
+
+---
+
+## Alert queries
+
+Create an **Action group** first, then one **Log search alert** per query on the App Insights / Log Analytics workspace.
+
+### Action group that emails a group
+
+1. Azure Portal → **Monitor** → **Action groups** → **Create**.
+2. Resource group: same as App Insights.
+3. Action group name: `ag-etc-filewatcher`.
+4. Display name: `ETC FileWatcher`.
+5. **Notifications** tab → Notification type **Email/SMS message/Push/Voice** → Email → `etc-ops@yourdomain` (or a distribution list).
+6. Review + create.
+
+When creating each alert rule: scope = the Application Insights resource (or its workspace), condition = custom log search, action group = `ag-etc-filewatcher`, severity as noted.
+
+Evaluation: **Frequency 5 minutes**, **Period 10 minutes**, unless noted.
+
+### 1. No heartbeat for 10 minutes (Severity 1)
+
+The service emits `FileWatcherHeartbeat` every 60 seconds. If none arrive for 10 minutes, the process is down, the machine is off the network, or telemetry is blocked.
+
+```kusto
+traces
+| where timestamp > ago(10m)
+| where message startswith "FileWatcherHeartbeat"
+  or customDimensions.EventName == "FileWatcherHeartbeat"
+| summarize Heartbeats = count()
+| where Heartbeats == 0
+```
+
+Alert logic: **Number of results greater than 0** (the query only returns a row when heartbeats are missing).  
+If your portal requires a threshold on a metric, use:
+
+```kusto
+traces
+| where timestamp > ago(10m)
+| where message startswith "FileWatcherHeartbeat"
+| summarize Heartbeats = count()
+```
+
+Alert when **Heartbeats is less than 1**. Set **Evaluation frequency** 5 minutes, **Period** 10 minutes. Enable **Mute actions** if you like after the first fire until data returns.
+
+### 2. Auth failures / expired secret (Severity 0)
+
+```kusto
+traces
+| where timestamp > ago(15m)
+| where message startswith "SharePointAuthFailure"
+   or customDimensions.EventName == "SharePointAuthFailure"
+   or message has "AADSTS7000222"
+| project timestamp, message, severityLevel, customDimensions
+```
+
+Alert when **Number of results greater than 0**.  
+`AADSTS7000222` means the **client secret is expired**. Rotate it ([Secret rotation](#secret-rotation)) and restart the service.
+
+### 3. Upload failures above a threshold (Severity 2)
+
+```kusto
+traces
+| where timestamp > ago(15m)
+| where message startswith "FileWatcherUploadFailure"
+   or customDimensions.EventName == "FileWatcherUploadFailure"
+| summarize Failures = count()
+| where Failures > 10
+```
+
+Alert when **Number of results greater than 0** (the `where Failures > 10` already thresholds). Adjust `10` if the scanner is bursty. Period 15 minutes.
+
+Equivalent metric alert: `filewatcher.files.upload_failures` **greater than 10** in 15 minutes.
+
+### 4. Backlog not decreasing (Severity 2)
+
+Heartbeats include `backlog=`. This query fires when the backlog stays high and is not shrinking.
+
+```kusto
+traces
+| where timestamp > ago(45m)
+| where message startswith "FileWatcherHeartbeat"
+| extend Backlog = toint(extract(@"backlog=([0-9]+)", 1, message))
+| summarize
+    MinBacklog = min(Backlog),
+    MaxBacklog = max(Backlog),
+    LastBacklog = arg_max(timestamp, Backlog).Backlog
+| where LastBacklog > 20 and LastBacklog >= MinBacklog
+```
+
+Alert when **Number of results greater than 0**. Period **45 minutes**, frequency **15 minutes**.  
+Interpretation: there are still more than 20 pending files, and the backlog did not drop during the window (catch-up stuck: auth, Graph throttling, or files locked).
+
+You can also chart `filewatcher.backlog.count` in Metrics.
+
+---
+
+## Optional: onboard the server to Azure Arc
+
+Azure Arc lets you run **Run Command** and collect the Windows Event Log without a VPN.
+
+1. In Azure Portal create **Azure Arc** → **Add machines** → **Add a single server** → Generate installation script (Windows).
+2. Copy the script to the file server and run it **as Administrator**. It installs the Connected Machine agent and registers the server in your subscription.
+3. Confirm the machine shows as **Connected**.
+4. **Run Command:** open the Arc machine → **Run command** → `RunPowerShellScript`, for example:
+
+```powershell
+Get-Service FileWatcherService | Format-List *
+Get-Content "$env:ProgramData\FileWatcherService\ledger.json" -TotalCount 40
+Get-WinEvent -LogName Application -MaxEvents 50 |
+  Where-Object { $_.Message -match 'FileWatcher|SharePoint' } |
+  Select-Object TimeCreated, Id, Message
+```
+
+5. **Event log collection:** install **Azure Monitor Agent** on the Arc machine, create a **Data Collection Rule** that sends Application log to the same Log Analytics workspace as App Insights. Then you can query Event Log even if the process cannot export OpenTelemetry.
+6. Lock down Arc with a dedicated resource group, Azure RBAC (least privilege), and private link if required by policy.
+
+Arc is optional. Heartbeats plus App Insights alerts are enough for “is it uploading?” without RDP/VPN.
+
+---
+
+## Secret rotation
+
+The December outage happened because the Graph **client secret expired** and uploads failed without a durable retry. Treat secrets as expiring certificates.
+
+### Rotate now (expired or about to expire)
+
+1. Azure Portal → **Microsoft Entra ID** → **App registrations** → the ETC FileWatcher / Graph app (`ClientId` in appsettings).
+2. **Certificates & secrets** → **New client secret**. Description: `filewatcher-YYYY-MM`. Copy the **Value** immediately. Set expiry (12 or 24 months).
+3. On the file server, stop the service: `Stop-Service FileWatcherService`
+4. Edit publish `appsettings.json` → `SharePoint:ClientSecret` to the new value. Set `SharePoint:ClientSecretExpiryUtc` to the secret’s expiry (`2027-12-13T00:00:00Z` style).
+5. `Start-Service FileWatcherService`
+6. Confirm `SharePointHealthCheckOk` in Event Log / App Insights and that `FileWatcherHeartbeat` shows a shrinking backlog.
+7. After uploads succeed, **delete the old secret** in Entra ID so it cannot be reused.
+
+Do not put the secret in git, email, or this repo’s `App.config` (keep `YOUR_CLIENT_SECRET_HERE`).
+
+### Alert before the next expiry (recommended)
+
+Pick at least one:
+
+1. **Service-side (already in this build):** set `SharePoint:ClientSecretExpiryUtc`. Within 30 days the service logs `SharePointSecretExpiring`. Alert:
+
+```kusto
+traces
+| where timestamp > ago(1h)
+| where message startswith "SharePointSecretExpiring"
+   or customDimensions.EventName == "SharePointSecretExpiring"
+```
+
+2. **Entra / Azure Advisor:** enable **App registration credential expiry** recommendations, or a Logic App / scheduled workbook on `application` credentials via Microsoft Graph `appCredential` expiry.
+3. **Calendar:** when you create a secret, add a reminder 30 days before expiry to the same email group used in the action group.
+
+Rotate **before** expiry. After `AADSTS7000222`, catch-up will retry failed files automatically once a valid secret is in place — that is what the ledger is for.
+
+---
+
+## Configuration reference (new keys)
+
+All keys are optional except the ones you already use. Defaults apply when omitted.
+
+| Key | Default | Purpose |
+|---|---|---|
+| `FileWatcher:LedgerPath` | `%ProgramData%\FileWatcherService\ledger.json` | Durable tracking file |
+| `FileWatcher:ReconcileIntervalMinutes` | `15` | Catch-up scan |
+| `FileWatcher:MaxConcurrentUploads` | `2` | Backlog throttle |
+| `FileWatcher:MaxRetryAttempts` | `10` | Live lock retries before catch-up takes over |
+| `FileWatcher:SkipIfExistsInSharePoint` | `false` | Graph exists check before upload |
+| `FileWatcher:HealthCheckIntervalMinutes` | `5` | Graph credential/site probe |
+| `FileWatcher:HeartbeatIntervalSeconds` | `60` | Heartbeat |
+| `FileWatcher:UploadTimeoutMinutes` | `5` | Per-file upload wait |
+| `FileWatcher:MaxBackoffSeconds` | `900` | Cap on failed-file retry delay |
+| `SharePoint:ClientSecretExpiryUtc` | _(empty)_ | Enables `SharePointSecretExpiring` |
+| `ApplicationInsights:ConnectionString` | _(empty)_ | Azure Monitor export; empty = local only |
+
+---
+
+## Troubleshooting without VPN (once App Insights is wired)
+
+| Symptom | Where to look |
+|---|---|
+| Service dead | Alert 1 (no heartbeat); Arc Run Command `Get-Service` |
+| Expired secret | Alert 2 `SharePointAuthFailure` / `AADSTS7000222` |
+| Files piling up | Alert 4 backlog; metric `filewatcher.backlog.count` |
+| Intermittent Graph errors | Alert 3 upload failures; traces `FileWatcherUploadFailure` |
+| Last file that made it | Heartbeat `lastSuccessFile=` or ledger `lastSuccessfulFile` |
