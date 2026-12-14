@@ -40,7 +40,7 @@ This will create a self-contained executable in `FileWatcherService\bin\Release\
 
 ### 2. Configure the Service
 
-Edit `appsettings.json` in the publish directory:
+Edit `appsettings.json` in the publish directory. **`.NET` allows `//` comments** in this file; existing production files may already have them.
 
 ```json
 {
@@ -196,6 +196,7 @@ The DLL should handle:
 - Check Windows Event Log for error details
 - Verify DLL path is correct
 - Ensure watch directory exists (service will create it if missing)
+- On ETC servers, **ThreatLocker** must allow `FileWatcherService.exe` **by path** for the service account **SVC-SchTsk**. Otherwise start fails with **Access is denied**.
 
 ### Files Not Uploading
 - Check service logs in Event Viewer
