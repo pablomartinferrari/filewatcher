@@ -54,8 +54,9 @@ public sealed class HeartbeatService : BackgroundService
 
         _logger.LogInformation(
             TelemetryEvents.HeartbeatId,
-            "{EventName} backlog={Backlog} lastSuccessUtc={LastSuccessUtc} lastSuccessFile={LastSuccessFile} secondsSinceLastSuccess={SecondsSinceLastSuccess} lastError={LastError} lastErrorUtc={LastErrorUtc} lastErrorCode={LastErrorCode} healthOk={HealthOk}",
+            "{EventName} instance={Instance} backlog={Backlog} lastSuccessUtc={LastSuccessUtc} lastSuccessFile={LastSuccessFile} secondsSinceLastSuccess={SecondsSinceLastSuccess} lastError={LastError} lastErrorUtc={LastErrorUtc} lastErrorCode={LastErrorCode} healthOk={HealthOk}",
             TelemetryEvents.Heartbeat,
+            _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
             _telemetry.BacklogCount,
             lastSuccess,
             lastSuccessFile,

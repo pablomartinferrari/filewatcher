@@ -11,7 +11,7 @@ namespace FileWatcherService;
 
 public static class TelemetryHosting
 {
-    public static IHostApplicationBuilder AddFileWatcherTelemetry(this IHostApplicationBuilder builder)
+    public static IHostApplicationBuilder AddFileWatcherTelemetry(this IHostApplicationBuilder builder, string instanceName)
     {
         builder.Services.AddSingleton<TelemetryState>();
         builder.Services.AddSingleton<FileWatcherMetrics>();
@@ -25,11 +25,16 @@ public static class TelemetryHosting
 
         builder.Services.AddOpenTelemetry()
             .ConfigureResource(resource => resource
-                .AddService(serviceName: "FileWatcherService", serviceNamespace: "ETC", serviceVersion: "1.1.0")
+                .AddService(
+                    serviceName: "FileWatcherService",
+                    serviceNamespace: "ETC",
+                    serviceVersion: "1.1.0",
+                    serviceInstanceId: instanceName)
                 .AddAttributes(new KeyValuePair<string, object>[]
                 {
                     new("deployment.environment", builder.Environment.EnvironmentName),
-                    new("host.name", Environment.MachineName)
+                    new("host.name", Environment.MachineName),
+                    new("service.instance.id", instanceName)
                 }))
             .WithTracing(tracing => tracing
                 .AddSource(FileWatcherMetrics.ActivitySourceName)

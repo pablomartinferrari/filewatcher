@@ -69,8 +69,9 @@ public sealed class SharePointHealthCheckService : BackgroundService
             _telemetry.LastHealthCheckSucceeded = true;
             _logger.LogInformation(
                 TelemetryEvents.HealthCheckOkId,
-                "{EventName} Graph credential and site access succeeded for {SiteUrl}",
+                "{EventName} instance={Instance} Graph credential and site access succeeded for {SiteUrl}",
                 TelemetryEvents.HealthCheckOk,
+                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
                 _configuration["SharePoint:SiteUrl"]);
         }
         catch (SharePointAuthException ex)
@@ -81,8 +82,9 @@ public sealed class SharePointHealthCheckService : BackgroundService
             _logger.LogError(
                 TelemetryEvents.AuthFailureId,
                 ex,
-                "{EventName} Graph credential or site access failed. ErrorCode={ErrorCode} ExpiredSecret={ExpiredSecret} AADSTS={Aadsts}",
+                "{EventName} instance={Instance} Graph credential or site access failed. ErrorCode={ErrorCode} ExpiredSecret={ExpiredSecret} AADSTS={Aadsts}",
                 TelemetryEvents.SharePointAuthFailure,
+                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
                 ex.ErrorCode,
                 ex.IsExpiredSecret,
                 ex.IsExpiredSecret ? SharePointAuthError.ExpiredSecretCode : ex.ErrorCode);
@@ -95,8 +97,9 @@ public sealed class SharePointHealthCheckService : BackgroundService
             _logger.LogError(
                 TelemetryEvents.AuthFailureId,
                 ex,
-                "{EventName} Graph credential or site access failed. ErrorCode={ErrorCode} ExpiredSecret={ExpiredSecret} AADSTS={Aadsts}",
+                "{EventName} instance={Instance} Graph credential or site access failed. ErrorCode={ErrorCode} ExpiredSecret={ExpiredSecret} AADSTS={Aadsts}",
                 TelemetryEvents.SharePointAuthFailure,
+                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
                 code,
                 expired,
                 expired ? SharePointAuthError.ExpiredSecretCode : code);
@@ -106,7 +109,10 @@ public sealed class SharePointHealthCheckService : BackgroundService
             _telemetry.LastHealthCheckUtc = DateTimeOffset.UtcNow;
             _telemetry.LastHealthCheckSucceeded = false;
             _telemetry.RecordError(ex.Message);
-            _logger.LogError(ex, "SharePoint health check failed.");
+            _logger.LogError(
+                ex,
+                "SharePoint health check failed. instance={Instance}",
+                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName);
         }
     }
 
@@ -127,8 +133,9 @@ public sealed class SharePointHealthCheckService : BackgroundService
         {
             _logger.LogWarning(
                 TelemetryEvents.SecretExpiringId,
-                "{EventName} the Graph client secret expires on {ExpiryUtc} ({Days} day(s) remaining). Rotate it before it expires to avoid silent upload failures.",
+                "{EventName} instance={Instance} the Graph client secret expires on {ExpiryUtc} ({Days} day(s) remaining). Rotate it before it expires to avoid silent upload failures.",
                 TelemetryEvents.SharePointSecretExpiring,
+                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
                 expiry,
                 Math.Max(0, (int)Math.Ceiling(remaining.TotalDays)));
         }
