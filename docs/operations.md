@@ -28,7 +28,7 @@ Production on **ETCROM-FILE2016** runs **two copies** of this service. They shar
 | `FileWatcherService` | `C:\FileWatcher` | `\\etcrom-file2016\data\Scanned Documents` | `FileWatcherService` |
 | `LabScannerSharepointExport` | `C:\migration\publish` | `\\etlrom-dc1\lab\Scans` | `LabScannerSharepointExport` |
 
-Deploy **into those existing folders**. Do not run `install-service.ps1` against them — that script recreates a service and can change `binPath`. Use [Deploy into an existing service folder](#deploy-into-an-existing-service-folder).
+Deploy **into those existing folders**. Do not run `install-service.ps1` against them — that script recreates a service and can change `binPath`. Use [Deploy into an existing service folder](#deploy-into-an-existing-service-folder). On ETC servers, **ThreatLocker** must allow `FileWatcherService.exe` **by path** for the service account **SVC-SchTsk**, or the service fails to start with **Access is denied**.
 
 Each instance must have its own ledger, for example:
 
@@ -39,7 +39,7 @@ If `LedgerPath` is omitted, the service defaults to `%ProgramData%\FileWatcherSe
 
 ### Keys to add to each existing `appsettings.json`
 
-Merge these into the **existing** file (do not replace the whole file). Keep `WatchPath`, `UploaderType`, `SiteUrl`, and `LibraryName` as they already are.
+Merge these into the **existing** file (do not replace the whole file). Keep `WatchPath`, `UploaderType`, `SiteUrl`, and `LibraryName` as they already are. Production `appsettings.json` files may contain `//` comments; `.NET` configuration allows them, so leave them in place.
 
 ```json
 "FileWatcher": {
@@ -443,3 +443,4 @@ All keys are optional except the ones you already use. Defaults apply when omitt
 | Files piling up | Alert 4 backlog; metric `filewatcher.backlog.count` |
 | Intermittent Graph errors | Alert 3 upload failures; traces `FileWatcherUploadFailure` |
 | Last file that made it | Heartbeat `lastSuccessFile=` or ledger `lastSuccessfulFile` |
+| Service will not start, **Access is denied** | ThreatLocker on ETC servers must allow `FileWatcherService.exe` **by path** for **SVC-SchTsk** (the service logon). Path-based allow, not hash-only — the binary changes on each publish. |

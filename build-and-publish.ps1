@@ -23,18 +23,9 @@ dotnet clean $projectPath
 Write-Host "Restoring packages..." -ForegroundColor Gray
 dotnet restore $projectPath
 
-# Build
-Write-Host "Building project..." -ForegroundColor Gray
-$buildResult = dotnet build $projectPath -c $Configuration --no-restore
-
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Build failed!" -ForegroundColor Red
-    exit 1
-}
-
-# Publish
+# Publish (build for $Runtime here — a RID-less `dotnet build` plus `publish --no-build` fails)
 Write-Host "Publishing project..." -ForegroundColor Gray
-$publishResult = dotnet publish $projectPath -c $Configuration -r $Runtime --self-contained -p:PublishSingleFile=true --no-build
+$publishResult = dotnet publish $projectPath -c $Configuration -r $Runtime --self-contained -p:PublishSingleFile=true --no-restore
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Publish failed!" -ForegroundColor Red

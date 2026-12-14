@@ -14,10 +14,18 @@ public static class FolderReconciler
         if (!Directory.Exists(watchPath))
             return Array.Empty<DiscoveredFile>();
 
-        var option = includeSubdirectories ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
+        // SearchOption.AllDirectories aborts the whole walk on UnauthorizedAccessException
+        // (production: unreadable subfolders such as "...\Chris\Ice storm damage").
+        var enumeration = new EnumerationOptions
+        {
+            RecurseSubdirectories = includeSubdirectories,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.None,
+            ReturnSpecialDirectories = false
+        };
         var results = new List<DiscoveredFile>();
 
-        foreach (var file in Directory.EnumerateFiles(watchPath, "*", option))
+        foreach (var file in Directory.EnumerateFiles(watchPath, "*", enumeration))
         {
             if (!FileFilters.ShouldWatch(file))
                 continue;

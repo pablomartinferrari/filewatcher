@@ -18,6 +18,48 @@ public sealed class FolderReconcilerTests : IDisposable
     }
 
     [Fact]
+    public void Discover_ContinuesWhenSubfolderIsInaccessible()
+    {
+        File.WriteAllText(Path.Combine(_dir, "visible.pdf"), "a");
+        var openSub = Path.Combine(_dir, "open");
+        Directory.CreateDirectory(openSub);
+        File.WriteAllText(Path.Combine(openSub, "also.pdf"), "y");
+
+        var locked = Path.Combine(_dir, "locked");
+        Directory.CreateDirectory(locked);
+        File.WriteAllText(Path.Combine(locked, "secret.pdf"), "x");
+
+        if (OperatingSystem.IsWindows())
+        {
+            // ACL deny is environment-dependent; still confirm a nested temp tree enumerates.
+            var files = FolderReconciler.Discover(_dir, includeSubdirectories: true);
+            var names = files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
+            Assert.Equal(new[] { "also.pdf", "secret.pdf", "visible.pdf" }, names);
+            return;
+        }
+
+        File.SetUnixFileMode(locked, UnixFileMode.None);
+        try
+        {
+            IReadOnlyList<DiscoveredFile>? files = null;
+            var thrown = Record.Exception(() =>
+                files = FolderReconciler.Discover(_dir, includeSubdirectories: true));
+            Assert.Null(thrown);
+            Assert.NotNull(files);
+
+            var names = files.Select(f => Path.GetFileName(f.FullPath)).OrderBy(n => n).ToArray();
+            Assert.Equal(new[] { "also.pdf", "visible.pdf" }, names);
+            Assert.DoesNotContain("secret.pdf", names);
+        }
+        finally
+        {
+            File.SetUnixFileMode(
+                locked,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
     public void Discover_SkipsTemporaryFiles_AndFindsRealOnes()
     {
         File.WriteAllText(Path.Combine(_dir, "keep.pdf"), "a");

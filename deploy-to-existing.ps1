@@ -67,12 +67,14 @@ Copy-Item -Path $targetFull -Destination $backupDir -Recurse -Force
 
 Write-Host "Copying publish output into $targetFull" -ForegroundColor Green
 Write-Host "  Preserving: appsettings.json, ETCStorageHelper.dll, *.dll.config" -ForegroundColor Cyan
+Write-Host "  Skipping:   deploy-to-existing.ps1 (if staged in PublishDir)" -ForegroundColor Cyan
 
 Get-ChildItem -Path $PublishDir -Force | ForEach-Object {
     $name = $_.Name
     if ($name -eq "appsettings.json") { return }
     if ($name -eq "ETCStorageHelper.dll") { return }
     if ($name -like "*.dll.config") { return }
+    if ($name -eq "deploy-to-existing.ps1") { return }
 
     $dest = Join-Path $targetFull $name
     if ($_.PSIsContainer) {
@@ -106,6 +108,7 @@ Write-Host "  Backup:     $backupDir"
 Write-Host ""
 if ($service.Status -ne "Running") {
     Write-Host "Service is not running. Check Event Viewer -> Application." -ForegroundColor Red
+    Write-Host "If the error is Access is denied, allow FileWatcherService.exe by path in ThreatLocker for SVC-SchTsk." -ForegroundColor Yellow
     exit 1
 }
 
