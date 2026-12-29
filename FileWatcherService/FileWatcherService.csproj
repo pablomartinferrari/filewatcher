@@ -50,4 +50,8 @@
     <ProjectReference Include="..\stubs\ETCStorageHelper\ETCStorageHelper.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="FileWatcherService.Tests" />
+  </ItemGroup>
+
 </Project>

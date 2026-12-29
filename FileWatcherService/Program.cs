@@ -12,6 +12,10 @@ builder.Services.AddWindowsService(options =>
 {
     options.ServiceName = "File Watcher Service";
 });
+builder.Services.Configure<HostOptions>(options =>
+{
+    options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.StopHost;
+});
 
 builder.Services.Configure<FileWatcherOptions>(builder.Configuration.GetSection(FileWatcherOptions.SectionName));
 
@@ -68,10 +72,30 @@ else
 }
 
 builder.Services.AddSingleton<UploadCoordinator>();
+builder.Services.AddSingleton<CatchUpSignal>();
+builder.Services.AddSingleton<FatalProcessExit>();
+builder.Services.AddSingleton<WatchPathHealth>();
+builder.Services.AddSingleton<IWatchPathProbe, FileSystemWatchPathProbe>();
+builder.Services.AddSingleton<IPathWatcherFactory, FileSystemPathWatcherFactory>();
+builder.Services.AddSingleton<IDirectoryListing>(_ => FileSystemDirectoryListing.Instance);
+builder.Services.AddSingleton<WatchPathSupervisor>();
 builder.Services.AddHostedService<FileWatcher>();
 builder.Services.AddHostedService<ReconciliationService>();
 builder.Services.AddHostedService<HeartbeatService>();
 builder.Services.AddHostedService<SharePointHealthCheckService>();
 
 var host = builder.Build();
-host.Run();
+var fatal = host.Services.GetRequiredService<FatalProcessExit>();
+try
+{
+    host.Run();
+}
+catch (Exception)
+{
+    fatal.MarkFailed(host.Services.GetService<IHostLifetime>());
+    throw;
+}
+finally
+{
+    fatal.ApplyProcessExitCode();
+}

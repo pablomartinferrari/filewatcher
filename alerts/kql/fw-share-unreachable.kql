@@ -1,0 +1,27 @@
+// fw-share-unreachable (sev1, 15 min): share down or partial scan, per instance.
+let expected = datatable(instance:string) [
+    "FileWatcherService",
+    "LabScannerSharepointExport"
+];
+expected
+| join kind=leftouter (
+    traces
+    | where timestamp > ago(15m)
+    | where message startswith "FileWatcherShareUnreachable"
+       or message startswith "FileWatcherPartialScan"
+       or customDimensions.EventName in ("FileWatcherShareUnreachable", "FileWatcherPartialScan")
+       or (message startswith "FileWatcherHeartbeat"
+           and (message has "shareStatus=Unreachable" or message has "shareStatus=Partial"))
+       or (message startswith "FileWatcherReconcileSummary"
+           and (message has "outcome=Unreachable" or message has "outcome=Partial"))
+    | extend instance = coalesce(
+        tostring(customDimensions.instance),
+        tostring(customDimensions.Instance),
+        extract(@"instance=([^\s]+)", 1, message),
+        cloud_RoleInstance,
+        "unknown")
+    | summarize Hits = count() by instance
+) on instance
+| extend Hits = coalesce(Hits, 0)
+| where Hits > 0
+| project instance, Hits

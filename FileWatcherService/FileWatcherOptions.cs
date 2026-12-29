@@ -34,6 +34,16 @@ public sealed class FileWatcherOptions
     public int MaxBackoffSeconds { get; set; } = 900;
 
     /// <summary>
+    /// First delay before retrying an unreachable watch path. Doubles up to ShareRetryMaxSeconds.
+    /// </summary>
+    public int ShareRetryInitialSeconds { get; set; } = 5;
+
+    /// <summary>
+    /// Cap on watch-path retry backoff (seconds).
+    /// </summary>
+    public int ShareRetryMaxSeconds { get; set; } = 60;
+
+    /// <summary>
     /// Optional library-relative folder prefix from SharePoint:FolderPath
     /// (or ETCStorage.Commercial.FolderPath). Empty keeps watch-folder-name-only paths.
     /// </summary>

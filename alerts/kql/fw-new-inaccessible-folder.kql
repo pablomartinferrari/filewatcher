@@ -1,0 +1,15 @@
+// fw-new-inaccessible-folder: ACL / access-denied only (not network-unreachable folders).
+traces
+| where timestamp > ago(15m)
+| where message startswith "FileWatcherSkippedFolder"
+   or customDimensions.EventName == "FileWatcherSkippedFolder"
+   or message has "Skipping folder that the service account cannot read"
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+| extend Folder = extract(@"cannot read: (.+)$", 1, message)
+| summarize Hits=count() by instance, Folder
+| where Hits > 0

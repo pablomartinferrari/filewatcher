@@ -54,7 +54,7 @@ public sealed class HeartbeatService : BackgroundService
 
         _logger.LogInformation(
             TelemetryEvents.HeartbeatId,
-            "{EventName} instance={Instance} backlog={Backlog} lastSuccessUtc={LastSuccessUtc} lastSuccessFile={LastSuccessFile} secondsSinceLastSuccess={SecondsSinceLastSuccess} lastError={LastError} lastErrorUtc={LastErrorUtc} lastErrorCode={LastErrorCode} healthOk={HealthOk}",
+            "{EventName} instance={Instance} backlog={Backlog} lastSuccessUtc={LastSuccessUtc} lastSuccessFile={LastSuccessFile} secondsSinceLastSuccess={SecondsSinceLastSuccess} lastError={LastError} lastErrorUtc={LastErrorUtc} lastErrorCode={LastErrorCode} healthOk={HealthOk} shareReachable={ShareReachable} shareStatus={ShareStatus} shareDegraded={ShareDegraded} lastReconcileOutcome={LastReconcileOutcome} lastReconcileUtc={LastReconcileUtc}",
             TelemetryEvents.Heartbeat,
             _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
             _telemetry.BacklogCount,
@@ -64,6 +64,11 @@ public sealed class HeartbeatService : BackgroundService
             _telemetry.LastError,
             _telemetry.LastErrorUtc,
             _telemetry.LastErrorCode,
-            _telemetry.LastHealthCheckSucceeded);
+            _telemetry.OverallHealthOk,
+            _telemetry.ShareReachable,
+            _telemetry.WatchPathStatus,
+            _telemetry.ShareDegraded,
+            _telemetry.LastReconcileOutcome,
+            _telemetry.LastReconcileUtc);
     }
 }

@@ -86,9 +86,14 @@ Get-ChildItem -Path $PublishDir -Force | ForEach-Object {
 }
 
 Write-Host "Applying delayed-auto start and restart-on-failure (logon/binPath unchanged)..." -ForegroundColor Green
-sc.exe config $ServiceName start= delayed-auto | Out-Null
-sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
-sc.exe failureflag $ServiceName 1 | Out-Null
+sc.exe config $ServiceName start= delayed-auto
+sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000
+# failureflag 1 = recovery also runs when the service stops with a nonzero Win32 exit code.
+sc.exe failureflag $ServiceName 1
+Write-Host ""
+Write-Host "Verify recovery with: sc.exe qfailure $ServiceName ; sc.exe qfailureflag $ServiceName" -ForegroundColor Cyan
+sc.exe qfailure $ServiceName
+sc.exe qfailureflag $ServiceName
 
 Write-Host "Starting '$ServiceName'..." -ForegroundColor Green
 Start-Service -Name $ServiceName

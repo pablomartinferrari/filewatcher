@@ -1,0 +1,7 @@
+// Helper: instance from custom dimensions, then the heartbeat/reconcile message, then cloud role.
+extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")

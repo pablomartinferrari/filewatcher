@@ -1,0 +1,22 @@
+// fw-heartbeat-missing (sev1, 10 min). Split by expected service instance.
+let expected = datatable(instance:string) [
+    "FileWatcherService",
+    "LabScannerSharepointExport"
+];
+expected
+| join kind=leftouter (
+    traces
+    | where timestamp > ago(10m)
+    | where message startswith "FileWatcherHeartbeat"
+       or customDimensions.EventName == "FileWatcherHeartbeat"
+    | extend instance = coalesce(
+        tostring(customDimensions.instance),
+        tostring(customDimensions.Instance),
+        extract(@"instance=([^\s]+)", 1, message),
+        cloud_RoleInstance,
+        "unknown")
+    | summarize Heartbeats = count() by instance
+) on instance
+| extend Heartbeats = coalesce(Heartbeats, 0)
+| where Heartbeats == 0
+| project instance, Heartbeats

@@ -1,0 +1,27 @@
+// fw-reconcile-missing (sev1, ~40 min). Reconcile interval is 15 min; 40 min is two missed cycles.
+let expected = datatable(instance:string) [
+    "FileWatcherService",
+    "LabScannerSharepointExport"
+];
+expected
+| join kind=leftouter (
+    traces
+    | where timestamp > ago(40m)
+    | where message startswith "FileWatcherReconcileSummary"
+       or message startswith "FileWatcherPartialScan"
+       or message startswith "FileWatcherShareUnreachable"
+       or customDimensions.EventName in (
+            "FileWatcherReconcileSummary",
+            "FileWatcherPartialScan",
+            "FileWatcherShareUnreachable")
+    | extend instance = coalesce(
+        tostring(customDimensions.instance),
+        tostring(customDimensions.Instance),
+        extract(@"instance=([^\s]+)", 1, message),
+        cloud_RoleInstance,
+        "unknown")
+    | summarize Reconciles = count() by instance
+) on instance
+| extend Reconciles = coalesce(Reconciles, 0)
+| where Reconciles == 0
+| project instance, Reconciles

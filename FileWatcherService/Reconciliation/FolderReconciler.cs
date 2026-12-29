@@ -5,12 +5,18 @@ public readonly record struct DiscoveredFile(string FullPath, long Size, DateTim
 public readonly record struct DiscoveryResult(
     IReadOnlyList<DiscoveredFile> Files,
     IReadOnlyList<string> SkippedFolders,
-    IReadOnlyList<string> EnumeratedFolders)
+    IReadOnlyList<string> EnumeratedFolders,
+    IReadOnlyList<string> UnreachableFolders,
+    bool RootUnreachable)
 {
     public static readonly DiscoveryResult Empty = new(
         Array.Empty<DiscoveredFile>(),
         Array.Empty<string>(),
-        Array.Empty<string>());
+        Array.Empty<string>(),
+        Array.Empty<string>(),
+        false);
+
+    public bool IsPartial => !RootUnreachable && UnreachableFolders.Count > 0;
 }
 
 /// <summary>
@@ -38,6 +44,8 @@ public static class FolderReconciler
         var files = new List<DiscoveredFile>();
         var skipped = new List<string>();
         var enumerated = new List<string>();
+        var unreachable = new List<string>();
+        var rootUnreachable = false;
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var stack = new Stack<(string Path, int Depth)>();
         stack.Push((watchPath, 0));
@@ -70,14 +78,8 @@ public static class FolderReconciler
                     }
                 }
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ClassifyFolderFailure(ex, dir, watchPath, skipped, unreachable, ref rootUnreachable))
             {
-                skipped.Add(dir);
-                continue;
-            }
-            catch (IOException)
-            {
-                skipped.Add(dir);
                 continue;
             }
 
@@ -91,14 +93,8 @@ public static class FolderReconciler
             {
                 subdirs = listing.EnumerateDirectories(dir);
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ClassifyFolderFailure(ex, dir, watchPath, skipped, unreachable, ref rootUnreachable))
             {
-                skipped.Add(dir);
-                continue;
-            }
-            catch (IOException)
-            {
-                skipped.Add(dir);
                 continue;
             }
 
@@ -119,27 +115,73 @@ public static class FolderReconciler
                             continue;
                         stack.Push((sub, depth + 1));
                     }
-                    catch (UnauthorizedAccessException)
+                    catch (Exception ex) when (ClassifyFolderFailure(ex, sub, watchPath, skipped, unreachable, ref rootUnreachable))
                     {
-                        skipped.Add(sub);
-                    }
-                    catch (IOException)
-                    {
-                        skipped.Add(sub);
                     }
                 }
             }
-            catch (UnauthorizedAccessException)
+            catch (Exception ex) when (ClassifyFolderFailure(ex, dir, watchPath, skipped, unreachable, ref rootUnreachable))
             {
-                skipped.Add(dir);
-            }
-            catch (IOException)
-            {
-                skipped.Add(dir);
             }
         }
 
-        return new DiscoveryResult(files, skipped, enumerated);
+        return new DiscoveryResult(files, skipped, enumerated, unreachable, rootUnreachable);
+    }
+
+    private static bool ClassifyFolderFailure(
+        Exception ex,
+        string dir,
+        string watchPath,
+        List<string> skipped,
+        List<string> unreachable,
+        ref bool rootUnreachable)
+    {
+        if (NetworkPathError.IsAccessDenied(ex))
+        {
+            skipped.Add(dir);
+            return true;
+        }
+
+        if (NetworkPathError.IsShareUnreachable(ex))
+        {
+            unreachable.Add(dir);
+            if (IsSamePath(dir, watchPath))
+                rootUnreachable = true;
+            return true;
+        }
+
+        if (ex is DirectoryNotFoundException && IsSamePath(dir, watchPath))
+        {
+            unreachable.Add(dir);
+            rootUnreachable = true;
+            return true;
+        }
+
+        if (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+        {
+            skipped.Add(dir);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsSamePath(string left, string right)
+    {
+        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(left),
+                Path.GetFullPath(right),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     public static IReadOnlyList<string> FindFilesNeedingUpload(

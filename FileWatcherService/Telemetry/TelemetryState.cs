@@ -17,6 +17,18 @@ public sealed class TelemetryState
     public DateTimeOffset? LastHeartbeatUtc { get; set; }
     public DateTimeOffset? LastHealthCheckUtc { get; set; }
     public bool LastHealthCheckSucceeded { get; set; }
+    public WatchPathStatus WatchPathStatus { get; set; }
+    public bool ShareReachable { get; set; } = true;
+    public bool ShareDegraded { get; set; }
+    public string? WatchPathError { get; set; }
+    public DateTimeOffset? LastReconcileUtc { get; set; }
+    public string LastReconcileOutcome { get; set; } = "None";
+    public int UnreachableFolderCount { get; set; }
+
+    /// <summary>
+    /// Graph health and watch-path health. A down share must not report healthOk=True.
+    /// </summary>
+    public bool OverallHealthOk => LastHealthCheckSucceeded && !ShareDegraded;
 
     public long BacklogCount
     {

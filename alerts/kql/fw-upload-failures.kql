@@ -1,0 +1,14 @@
+// fw-upload-failures: fires on a single FileWatcherUploadFailure.
+// Access-denied / locked folders use FileWatcherSkippedFolder and are excluded.
+traces
+| where timestamp > ago(15m)
+| where message startswith "FileWatcherUploadFailure"
+   or customDimensions.EventName == "FileWatcherUploadFailure"
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+| summarize Failures = count() by instance
+| where Failures > 0
