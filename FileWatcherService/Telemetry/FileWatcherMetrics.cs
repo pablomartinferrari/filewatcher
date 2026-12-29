@@ -51,6 +51,16 @@ public sealed class FileWatcherMetrics : IDisposable
             () => new Measurement<long>(state.SkippedFolderCount, _instanceTag),
             unit: "{folder}",
             description: "Folders skipped during reconcile because they were inaccessible");
+        _meter.CreateObservableGauge(
+            "filewatcher.share.reachable",
+            () => new Measurement<long>(state.ShareReachable ? 1 : 0, _instanceTag),
+            unit: "{bool}",
+            description: "1 when the watch path root is reachable");
+        _meter.CreateObservableGauge(
+            "filewatcher.share.degraded",
+            () => new Measurement<long>(state.ShareDegraded ? 1 : 0, _instanceTag),
+            unit: "{bool}",
+            description: "1 when the watch path is unreachable, partial, or the watcher is in error");
     }
 
     public void RecordUploaded() => _uploaded.Add(1, _instanceTag);

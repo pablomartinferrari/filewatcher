@@ -15,7 +15,8 @@ This service runs on a Windows file server and watches a specified folder (and o
 - **Durable ledger**: Files seen, uploaded, and failed are persisted on disk with status, time, and error
 - **Self-healing catch-up**: Startup and periodic reconcile (default 15 minutes) uploads missing/failed files without re-uploading successes
 - **SharePoint Integration**: ETCStorageHelper / Microsoft Graph (app-only client secret). Do not use the DirectAPI REST uploader for production.
-- **Windows Service**: Delayed automatic start and restart-on-failure
+- **Windows Service**: Delayed automatic start, restart-on-failure, and `failureflag` so a nonzero stop is recovered
+- **Share outages**: Unreachable UNC/DFS roots are retried (never created); `FileSystemWatcher` errors re-create the watcher and catch up
 - **Azure observability**: OpenTelemetry → Application Insights (logs, traces, custom metrics, 1-minute heartbeat)
 - **Credential health check**: Distinct `SharePointAuthFailure` log for expired secrets (`AADSTS7000222`)
 - **Error Handling**: Bounded concurrency, exponential backoff, retries that survive process restart
@@ -195,7 +196,8 @@ The DLL should handle:
 ### Service Won't Start
 - Check Windows Event Log for error details
 - Verify DLL path is correct
-- Ensure watch directory exists (service will create it if missing)
+- Ensure watch directory exists. **Local** paths may be created if missing; **UNC/DFS** roots are never created — the service waits and retries
+- Confirm recovery: `sc.exe qfailure FileWatcherService` and `sc.exe qfailureflag FileWatcherService` (expect flag 1)
 - On ETC servers, **ThreatLocker** must allow `FileWatcherService.exe` **by path** for the service account **SVC-SchTsk**. Otherwise start fails with **Access is denied**.
 
 ### Files Not Uploading

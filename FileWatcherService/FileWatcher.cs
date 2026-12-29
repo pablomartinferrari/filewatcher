@@ -12,7 +12,9 @@ public class FileWatcher : BackgroundService
     private readonly ILogger<FileWatcher> _logger;
     private readonly UploadCoordinator _coordinator;
     private readonly FileWatcherOptions _options;
-    private FileSystemWatcher? _watcher;
+    private readonly WatchPathSupervisor _supervisor;
+    private readonly FatalProcessExit _fatal;
+    private readonly IHostLifetime? _lifetime;
     private readonly Dictionary<string, DateTime> _pendingFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (int retryCount, DateTime lastAttempt)> _retryAttempts = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _processGate = new(1, 1);
@@ -20,65 +22,57 @@ public class FileWatcher : BackgroundService
     public FileWatcher(
         ILogger<FileWatcher> logger,
         UploadCoordinator coordinator,
-        IOptions<FileWatcherOptions> options)
+        IOptions<FileWatcherOptions> options,
+        WatchPathSupervisor supervisor,
+        FatalProcessExit fatal,
+        IHostLifetime? lifetime = null)
     {
         _logger = logger;
         _coordinator = coordinator;
         _options = options.Value;
+        _supervisor = supervisor;
+        _fatal = fatal;
+        _lifetime = lifetime;
 
         if (string.IsNullOrWhiteSpace(_options.WatchPath))
             throw new ArgumentNullException("FileWatcher:WatchPath configuration is required");
+
+        _supervisor.FileCreated += OnFileCreated;
+        _supervisor.FileChanged += OnFileChanged;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
-            if (!Directory.Exists(_options.WatchPath))
-            {
-                _logger.LogWarning("Watch directory does not exist: {WatchPath}. Creating it.", _options.WatchPath);
-                Directory.CreateDirectory(_options.WatchPath);
-            }
-
-            InitializeFileWatcher();
-
-            _logger.LogInformation(
-                "File watcher started. instance={Instance} Monitoring: {WatchPath}, IncludeSubdirs: {IncludeSubdirs}",
-                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName,
-                _options.WatchPath, _options.IncludeSubdirectories);
-
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-            while (await timer.WaitForNextTickAsync(stoppingToken))
+            do
             {
+                _supervisor.TryEnsureWatcher();
                 await ProcessPendingFilesAsync(stoppingToken);
             }
+            while (await timer.WaitForNextTickAsync(stoppingToken));
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error in file watcher execution");
+            _logger.LogError(
+                TelemetryEvents.FatalExitId,
+                ex,
+                "{EventName} instance={Instance} File watcher failed fatally and will exit so Windows service recovery can restart it.",
+                TelemetryEvents.FatalExit,
+                _options.InstanceName ?? InstanceNameResolver.DefaultInstanceName);
+            _fatal.MarkFailed(_lifetime);
             throw;
         }
         finally
         {
-            _watcher?.Dispose();
+            _supervisor.FileCreated -= OnFileCreated;
+            _supervisor.FileChanged -= OnFileChanged;
+            _supervisor.DisposeWatcher();
         }
-    }
-
-    private void InitializeFileWatcher()
-    {
-        _watcher = new FileSystemWatcher(_options.WatchPath)
-        {
-            IncludeSubdirectories = _options.IncludeSubdirectories,
-            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
-            EnableRaisingEvents = true
-        };
-
-        _watcher.Created += OnFileCreated;
-        _watcher.Changed += OnFileChanged;
-        _watcher.Error += OnWatcherError;
     }
 
     private void OnFileCreated(object sender, FileSystemEventArgs e)
@@ -89,16 +83,11 @@ public class FileWatcher : BackgroundService
 
     private void OnFileChanged(object sender, FileSystemEventArgs e)
     {
-        if (File.Exists(e.FullPath) && FileFilters.ShouldWatch(e.FullPath))
+        if (TryFileExists(e.FullPath) && FileFilters.ShouldWatch(e.FullPath))
         {
             _logger.LogDebug("File changed: {FilePath}", e.FullPath);
             AddOrUpdatePendingFile(e.FullPath);
         }
-    }
-
-    private void OnWatcherError(object sender, ErrorEventArgs e)
-    {
-        _logger.LogError(e.GetException(), "FileSystemWatcher error occurred. Catch-up reconciliation will recover missed files.");
     }
 
     private void AddOrUpdatePendingFile(string filePath)
@@ -130,7 +119,7 @@ public class FileWatcher : BackgroundService
 
                     foreach (var kvp in _pendingFiles)
                     {
-                        if (!File.Exists(kvp.Key))
+                        if (!TryFileExists(kvp.Key))
                             continue;
 
                         var isInitialDelayPassed = kvp.Value <= cutoffTime;
@@ -161,6 +150,11 @@ public class FileWatcher : BackgroundService
                     {
                         _retryAttempts.Remove(filePath);
                     }
+                }
+                catch (IOException ex) when (NetworkPathError.IsShareUnreachable(ex))
+                {
+                    _logger.LogWarning(ex, "Share unreachable while processing {FilePath}; will retry after backoff.", filePath);
+                    HandleLockedFile(filePath, ex);
                 }
                 catch (IOException ex)
                 {
@@ -200,5 +194,17 @@ public class FileWatcher : BackgroundService
         }
 
         AddOrUpdatePendingFile(filePath);
+    }
+
+    private static bool TryFileExists(string path)
+    {
+        try
+        {
+            return File.Exists(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 }

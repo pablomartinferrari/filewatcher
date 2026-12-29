@@ -12,6 +12,9 @@ public sealed class ReconciliationService : BackgroundService
     private readonly UploadCoordinator _coordinator;
     private readonly FileLedger _ledger;
     private readonly TelemetryState _telemetry;
+    private readonly WatchPathHealth _health;
+    private readonly CatchUpSignal _catchUp;
+    private readonly IDirectoryListing _listing;
     private readonly FileWatcherOptions _options;
     private readonly ILogger<ReconciliationService> _logger;
     private readonly HashSet<string> _skippedFolders = new(StringComparer.OrdinalIgnoreCase);
@@ -20,12 +23,18 @@ public sealed class ReconciliationService : BackgroundService
         UploadCoordinator coordinator,
         FileLedger ledger,
         TelemetryState telemetry,
+        WatchPathHealth health,
+        CatchUpSignal catchUp,
+        IDirectoryListing listing,
         IOptions<FileWatcherOptions> options,
         ILogger<ReconciliationService> logger)
     {
         _coordinator = coordinator;
         _ledger = ledger;
         _telemetry = telemetry;
+        _health = health;
+        _catchUp = catchUp;
+        _listing = listing;
         _options = options.Value;
         _logger = logger;
     }
@@ -36,9 +45,26 @@ public sealed class ReconciliationService : BackgroundService
 
         await ReconcileAsync(stoppingToken);
 
-        using var timer = new PeriodicTimer(interval);
-        while (await timer.WaitForNextTickAsync(stoppingToken))
+        while (!stoppingToken.IsCancellationRequested)
         {
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            var delay = Task.Delay(interval, waitCts.Token);
+            var catchUp = _catchUp.WaitAsync(waitCts.Token);
+            var completed = await Task.WhenAny(delay, catchUp);
+            waitCts.Cancel();
+            try
+            {
+                await completed;
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                // The other waiter was cancelled; continue.
+            }
+
             await ReconcileAsync(stoppingToken);
         }
     }
@@ -50,22 +76,51 @@ public sealed class ReconciliationService : BackgroundService
         var queuedCount = 0;
         var skippedCount = 0;
         var enumeratedCount = 0;
+        var unreachableCount = 0;
         var backlog = 0;
+        var outcome = "Failed";
 
         try
         {
-            if (!Directory.Exists(_options.WatchPath))
-            {
-                _logger.LogWarning(
-                    "Watch directory does not exist during reconcile: {WatchPath}. Still attempting enumeration (UNC Directory.Exists can be wrong).",
-                    _options.WatchPath);
-            }
-
-            var discovered = FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories);
+            var discovered = FolderReconciler.Discover(
+                _options.WatchPath,
+                _options.IncludeSubdirectories,
+                _listing);
             discoveredCount = discovered.Files.Count;
             skippedCount = discovered.SkippedFolders.Count;
             enumeratedCount = discovered.EnumeratedFolders.Count;
+            unreachableCount = discovered.UnreachableFolders.Count;
+            _telemetry.LastReconcileUtc = DateTimeOffset.UtcNow;
+            _telemetry.UnreachableFolderCount = unreachableCount;
+
+            if (discovered.RootUnreachable)
+            {
+                outcome = "Unreachable";
+                _telemetry.LastReconcileOutcome = outcome;
+                _health.MarkUnreachable(
+                    _options.WatchPath,
+                    error: "Watch path could not be enumerated.");
+                LogReconcileSummary(instance, discoveredCount, queuedCount, backlog, skippedCount, enumeratedCount, unreachableCount, outcome);
+                return;
+            }
+
             ReportSkippedFolders(discovered);
+
+            if (discovered.IsPartial)
+            {
+                outcome = "Partial";
+                _health.MarkPartial(
+                    _options.WatchPath,
+                    unreachableCount,
+                    discoveredCount,
+                    enumeratedCount,
+                    skippedCount);
+            }
+            else
+            {
+                outcome = discoveredCount == 0 ? "Empty" : "Ok";
+                _health.MarkHealthy(_options.WatchPath, "Reconcile completed.");
+            }
 
             using (_ledger.BeginBulkUpdate())
             {
@@ -87,18 +142,33 @@ public sealed class ReconciliationService : BackgroundService
             backlog = FolderReconciler.CountPendingBacklog(discovered.Files, _ledger);
             _telemetry.BacklogCount = backlog;
             _telemetry.HydrateFromLedger(_ledger);
+            _telemetry.LastReconcileOutcome = outcome;
 
-            if (discoveredCount == 0)
+            if (discoveredCount == 0 && outcome == "Empty")
             {
                 _logger.LogWarning(
-                    "{EventName} instance={Instance} discovered={Discovered} queued={Queued} enumeratedFolders={Enumerated} skippedFolders={Skipped} watchPath={WatchPath}. Empty discovery — check share permissions, DFS/reparse subfolders, and whether the service account can list the UNC path.",
+                    "{EventName} instance={Instance} outcome={Outcome} discovered={Discovered} queued={Queued} enumeratedFolders={Enumerated} skippedFolders={Skipped} unreachableFolders={Unreachable} watchPath={WatchPath}. Empty discovery — check share permissions, DFS/reparse subfolders, and whether the service account can list the UNC path.",
                     TelemetryEvents.ReconcileSummary,
                     instance,
+                    outcome,
                     discoveredCount,
                     queuedCount,
                     enumeratedCount,
                     skippedCount,
+                    unreachableCount,
                     _options.WatchPath);
+            }
+            else if (outcome == "Partial")
+            {
+                _logger.LogWarning(
+                    "Reconciliation scan was partial: {Discovered} files, {Needed} needing upload, backlog={Backlog}, skippedFolders={SkippedCount}, unreachableFolders={Unreachable}. Last success: {LastSuccess} ({LastFile})",
+                    discoveredCount,
+                    queuedCount,
+                    backlog,
+                    skippedCount,
+                    unreachableCount,
+                    _ledger.LastSuccessfulUploadUtc,
+                    _ledger.LastSuccessfulFile);
             }
             else
             {
@@ -116,7 +186,7 @@ public sealed class ReconciliationService : BackgroundService
             {
                 await _coordinator.ProcessManyAsync(needed, cancellationToken);
                 _telemetry.BacklogCount = FolderReconciler.CountPendingBacklog(
-                    FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories).Files,
+                    FolderReconciler.Discover(_options.WatchPath, _options.IncludeSubdirectories, _listing).Files,
                     _ledger);
                 backlog = (int)_telemetry.BacklogCount;
             }
@@ -125,21 +195,50 @@ public sealed class ReconciliationService : BackgroundService
         {
             return;
         }
+        catch (Exception ex) when (NetworkPathError.IsShareUnreachable(ex))
+        {
+            outcome = "Unreachable";
+            _telemetry.LastReconcileUtc = DateTimeOffset.UtcNow;
+            _telemetry.LastReconcileOutcome = outcome;
+            _health.MarkUnreachable(_options.WatchPath, ex);
+            _logger.LogError(ex, "Reconciliation run could not reach the watch path.");
+        }
         catch (Exception ex)
         {
+            outcome = "Failed";
+            _telemetry.LastReconcileUtc = DateTimeOffset.UtcNow;
+            _telemetry.LastReconcileOutcome = outcome;
             _logger.LogError(ex, "Reconciliation run failed.");
         }
 
-        _logger.LogWarning(
+        LogReconcileSummary(instance, discoveredCount, queuedCount, backlog, skippedCount, enumeratedCount, unreachableCount, outcome);
+    }
+
+    private void LogReconcileSummary(
+        string instance,
+        int discoveredCount,
+        int queuedCount,
+        int backlog,
+        int skippedCount,
+        int enumeratedCount,
+        int unreachableCount,
+        string outcome)
+    {
+        // Keep FileWatcherReconcileSummary on every run (Warning so Event Log shows it).
+        // Partial/Unreachable/Empty/Failed also emit dedicated share events.
+        _logger.Log(
+            LogLevel.Warning,
             TelemetryEvents.ReconcileSummaryId,
-            "{EventName} instance={Instance} discovered={Discovered} queued={Queued} backlog={Backlog} skippedFolders={Skipped} enumeratedFolders={Enumerated} watchPath={WatchPath}",
+            "{EventName} instance={Instance} outcome={Outcome} discovered={Discovered} queued={Queued} backlog={Backlog} skippedFolders={Skipped} enumeratedFolders={Enumerated} unreachableFolders={Unreachable} watchPath={WatchPath}",
             TelemetryEvents.ReconcileSummary,
             instance,
+            outcome,
             discoveredCount,
             queuedCount,
             backlog,
             skippedCount,
             enumeratedCount,
+            unreachableCount,
             _options.WatchPath);
     }
 

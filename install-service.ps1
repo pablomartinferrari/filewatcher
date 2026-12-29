@@ -26,12 +26,29 @@ function Set-ServiceRecovery {
     param([string]$Name)
 
     Write-Host "Configuring delayed automatic start..." -ForegroundColor Green
-    sc.exe config $Name start= delayed-auto | Out-Null
+    sc.exe config $Name start= delayed-auto
 
-    Write-Host "Configuring service recovery (restart on failure)..." -ForegroundColor Green
+    Write-Host "Configuring service recovery (restart on failure, including nonzero SERVICE_STOPPED)..." -ForegroundColor Green
     # Reset fail count after 1 day. Restart after 60s, then 60s, then 60s.
-    sc.exe failure $Name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
-    sc.exe failureflag $Name 1 | Out-Null
+    sc.exe failure $Name reset= 86400 actions= restart/60000/restart/60000/restart/60000
+    # failureflag 1 = also run recovery when the service exits with a nonzero Win32 code
+    # (not only when the process crashes). Required so .NET StopHost is restarted.
+    sc.exe failureflag $Name 1
+    Show-ServiceRecovery -Name $Name
+}
+
+function Show-ServiceRecovery {
+    param([string]$Name)
+
+    Write-Host ""
+    Write-Host "Verify recovery with:" -ForegroundColor Cyan
+    Write-Host "  sc.exe qfailure $Name"
+    Write-Host "  sc.exe qfailureflag $Name"
+    Write-Host ""
+    Write-Host "Current qfailure:" -ForegroundColor Cyan
+    sc.exe qfailure $Name
+    Write-Host "Current qfailureflag (expect FAILUREACTIONS_FLAG: TRUE / 1):" -ForegroundColor Cyan
+    sc.exe qfailureflag $Name
 }
 
 $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -87,7 +104,8 @@ Write-Host "  Name: $ServiceName"
 Write-Host "  Display Name: $DisplayName"
 Write-Host "  Executable: $serviceExePath"
 Write-Host "  Start type: $startType (expected: Auto / delayed-auto)"
-Write-Host "  Recovery: restart after 60s on failure"
+Write-Host "  Recovery: restart after 60s on failure; failureflag=1 (nonzero SERVICE_STOPPED too)"
+Write-Host "  Check:    sc.exe qfailure $ServiceName ; sc.exe qfailureflag $ServiceName"
 Write-Host ""
 Write-Host "To manage the service:" -ForegroundColor Cyan
 Write-Host "  Start:  Start-Service -Name $ServiceName"

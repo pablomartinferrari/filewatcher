@@ -11,9 +11,10 @@ This service runs on an on-prem Windows file server. It watches a scanner folder
 - Uploads use **bounded concurrency** (default 2) with exponential backoff so a large backlog does not overwhelm Graph.
 - Optional `SkipIfExistsInSharePoint` checks Graph before uploading.
 - Logs, traces, and custom metrics go to Application Insights when a connection string is set. If it is empty, the service still runs.
-- A **FileWatcherHeartbeat** event is logged every minute (backlog, last success, last error).
+- A **FileWatcherHeartbeat** event is logged every minute (backlog, last success, last error, **share health**).
 - A Graph **health check** runs every 5 minutes and logs **SharePointAuthFailure** for expired secrets (`AADSTS7000222`).
-- The Windows service is **delayed-auto** and **restarts on failure**.
+- An unreachable UNC/DFS watch root **does not kill the process**. The service retries with backoff, reports `healthOk=False`, and re-creates the watcher when the share returns. It **never creates** a missing UNC/DFS root (local paths may still be created).
+- The Windows service is **delayed-auto** and **restarts on failure**, including nonzero `SERVICE_STOPPED` when `sc.exe failureflag … 1` is set.
 
 Do **not** use `SharePointUploader.cs` / `UploaderType: DirectAPI` for production. SharePoint rejects app-only client secrets on that REST path. Keep `UploaderType` as `ETCStorageHelper`.
 
@@ -74,6 +75,45 @@ Old installs store scanner settings in `appsettings.json` and Graph secrets in `
 Paste the **new** Graph client secret into **`appsettings.json` → `SharePoint:ClientSecret`**. That is the key this version uses for health checks and uploads.
 
 This build also falls back to `ETCStorage.Commercial.ClientSecret` in `FileWatcherService.dll.config` if `SharePoint:ClientSecret` is missing, so an old config still starts. Prefer putting the new secret in `appsettings.json` (`SharePoint:ClientSecret`) so it is obvious on the next rotation. The deploy script **does not overwrite** `appsettings.json`, `ETCStorageHelper.dll`, or `*.dll.config`.
+
+---
+
+## Share outages and Windows service recovery
+
+Production on 26 Dec 2026 (lab copy): the watch root `\\etlrom-dc1\lab\Scans` disappeared. The service logged `Watch directory does not exist … Creating it.`, `CreateDirectory` threw `The network path was not found.`, `BackgroundServiceExceptionBehavior` stopped the host, and the process stayed down for ~11.5 hours.
+
+**Why SCM did not restart it:** on **.NET 10** (before .NET 11), a `BackgroundService` that throws with `StopHost` stops the host and `IHost.Run()` completes **successfully** (exit code 0). `WindowsServiceLifetime` reports a graceful `SERVICE_STOPPED`. Recovery actions do not run unless:
+
+1. The Win32 service exit code is **nonzero** (`ServiceBase.ExitCode` / `Environment.ExitCode`), and
+2. `sc.exe failureflag <name> 1` is set (recover on nonzero stop, not only process crash).
+
+.NET 11 makes `Run()` throw (nonzero process exit) but still signals a graceful stop first, so (1) and (2) remain required. This build sets a nonzero exit code on **true** fatal failures and keeps share/network errors **non-fatal**.
+
+After deploy, as Administrator:
+
+```powershell
+sc.exe qfailure FileWatcherService
+sc.exe qfailureflag FileWatcherService
+sc.exe qfailure LabScannerSharepointExport
+sc.exe qfailureflag LabScannerSharepointExport
+```
+
+Expect restart actions at 60s and `FAILUREACTIONS_FLAG` / flag **TRUE (1)**. `deploy-to-existing.ps1` and `install-service.ps1` set `failure`, `failureflag`, and delayed-auto. They do not change logon or `binPath`.
+
+Telemetry when the share is down or only partly listable:
+
+| Event | When |
+|---|---|
+| `FileWatcherShareUnreachable` | Watch root cannot be enumerated / created watcher failed with a network error |
+| `FileWatcherPartialScan` | Root listed, but some folders failed with a **network** error (not ACL) |
+| `FileWatcherShareRecovered` | Share or watcher is healthy again; catch-up reconcile is requested |
+| `FileWatcherWatcherError` | `FileSystemWatcher.Error`; watcher is disposed and re-created |
+| `FileWatcherReconcileSummary` `outcome=Unreachable\|Partial\|Ok\|Empty\|Failed` | Every reconcile (Warning so Event Log shows it) |
+| Heartbeat `healthOk=False shareReachable=… shareStatus=Unreachable\|Partial` | Every 60s while degraded |
+
+Access-denied person folders stay `FileWatcherSkippedFolder` / `fw-new-inaccessible-folder`. They are **not** upload failures and **not** share-unreachable.
+
+Alert KQL lives in [`alerts/`](../alerts/README.md) (repo only — do not apply from this change).
 
 ---
 
@@ -138,7 +178,7 @@ New keys are optional; existing `appsettings.json` files keep working with defau
 .\install-service.ps1
 ```
 
-This creates `FileWatcherService` with **delayed automatic** start and **restart on failure** (60 seconds, three times, fail count reset daily).
+This creates `FileWatcherService` with **delayed automatic** start, **restart on failure** (60 seconds, three times, fail count reset daily), and **`sc.exe failureflag … 1`**. Confirm with `sc.exe qfailure` and `sc.exe qfailureflag`.
 
 ### 4. Upgrade (service already installed)
 
@@ -211,6 +251,8 @@ If no connection string is set, the service logs `Application Insights is not co
 | `filewatcher.backlog.count` | Files not yet successfully uploaded |
 | `filewatcher.upload.seconds_since_last_success` | Freshness of the last success |
 | `filewatcher.reconcile.skipped_folders` | Folders skipped this reconcile because the service account cannot read them (tagged `instance`) |
+| `filewatcher.share.reachable` | 1 when the watch root is reachable |
+| `filewatcher.share.degraded` | 1 when unreachable, partial, or watcher error |
 
 ---
 
@@ -218,7 +260,7 @@ If no connection string is set, the service logs `Application Insights is not co
 
 Create an **Action group** first, then one **Log search alert** per query on the App Insights / Log Analytics workspace.
 
-All four queries are **per instance**. Two copies share this App Insights resource (`FileWatcherService` and `LabScannerSharepointExport`). `instance` is a custom dimension; OpenTelemetry also sets `cloud_RoleInstance` from `service.instance.id`.
+Queries are **per instance**. Two copies share this App Insights resource (`FileWatcherService` and `LabScannerSharepointExport`). `instance` is a custom dimension; OpenTelemetry also sets `cloud_RoleInstance` from `service.instance.id`. Rule names and KQL: [`alerts/`](../alerts/README.md).
 
 ### Action group that emails a group
 
@@ -229,9 +271,9 @@ All four queries are **per instance**. Two copies share this App Insights resour
 5. **Notifications** tab → Notification type **Email/SMS message/Push/Voice** → Email → `etc-ops@yourdomain` (or a distribution list).
 6. Review + create.
 
-When creating each alert rule: scope = the Application Insights resource (or its workspace), condition = custom log search, action group = `ag-etc-filewatcher`, severity as noted.
+When creating each alert rule: scope = Application Insights **`filewatcher-insights`** in **`rg-intranet-dev`** / subscription **`etc-sub`**, condition = custom log search, action group = **`ag-etc-filewatcher`** (email + SMS), severity as noted.
 
-Evaluation: **Frequency 5 minutes**, **Period 10 minutes**, unless noted.
+Canonical KQL and rule names: [`alerts/`](../alerts/README.md). Evaluation: **Frequency 5 minutes**, **Period 10 minutes**, unless noted. Heartbeat stays **60 seconds**.
 
 Helper used in the queries (instance from the log, then cloud role instance):
 
@@ -306,7 +348,9 @@ traces
 Alert when **Number of results greater than 0**.  
 `AADSTS7000222` means the **client secret is expired** on that instance. Rotate it ([Secret rotation](#secret-rotation)) and restart **that** service.
 
-### 3. Upload failures above a threshold (Severity 2) — per instance
+### 3. Upload failures (`fw-upload-failures`, Severity 2) — per instance
+
+Fires on a **single** `FileWatcherUploadFailure`. Inaccessible (ACL) folders are `FileWatcherSkippedFolder` and are excluded.
 
 ```kusto
 traces
@@ -320,10 +364,10 @@ traces
     cloud_RoleInstance,
     "unknown")
 | summarize Failures = count() by instance
-| where Failures > 10
+| where Failures > 0
 ```
 
-Alert when **Number of results greater than 0**. Adjust `10` if one scanner is bursty. Period 15 minutes.
+Alert when **Number of results greater than 0**. Period 15 minutes.
 
 Equivalent metric: `filewatcher.files.upload_failures` split by dimension `instance`.
 
@@ -352,6 +396,14 @@ Alert when **Number of results greater than 0**. Period **45 minutes**, frequenc
 Interpretation: that instance still has more than 20 pending files, and its backlog did not drop (auth, Graph throttling, or locked files).
 
 You can also chart `filewatcher.backlog.count` split by `instance`.
+
+### 5. Share unreachable or partial scan (`fw-share-unreachable`, Severity 1)
+
+See [`alerts/kql/fw-share-unreachable.kql`](../alerts/kql/fw-share-unreachable.kql). Period **15 minutes**.
+
+### 6. No reconcile (`fw-reconcile-missing`, Severity 1)
+
+No `FileWatcherReconcileSummary` / `FileWatcherPartialScan` / `FileWatcherShareUnreachable` from an expected instance for **40 minutes** (two missed 15-minute cycles). Query: [`alerts/kql/fw-reconcile-missing.kql`](../alerts/kql/fw-reconcile-missing.kql).
 
 ### Skipped folders (inaccessible subfolders)
 
@@ -463,6 +515,8 @@ All keys are optional except the ones you already use. Defaults apply when omitt
 | `FileWatcher:HeartbeatIntervalSeconds` | `60` | Heartbeat |
 | `FileWatcher:UploadTimeoutMinutes` | `5` | Per-file upload wait |
 | `FileWatcher:MaxBackoffSeconds` | `900` | Cap on failed-file retry delay |
+| `FileWatcher:ShareRetryInitialSeconds` | `5` | First retry delay when the watch share is down |
+| `FileWatcher:ShareRetryMaxSeconds` | `60` | Cap on watch-share retry backoff |
 | `SharePoint:FolderPath` | _(empty)_ | Prefix in front of `{watch folder}/{relative}`. Lab uses `ETL` → `ETL/Scans/...`. Main instance must stay empty. |
 | `SharePoint:ClientSecretExpiryUtc` | _(empty)_ | Enables `SharePointSecretExpiring` |
 | `ApplicationInsights:ConnectionString` | _(empty)_ | Azure Monitor export; empty = local only |
@@ -473,7 +527,9 @@ All keys are optional except the ones you already use. Defaults apply when omitt
 
 | Symptom | Where to look |
 |---|---|
-| Service dead | Alert 1 (no heartbeat); Arc Run Command `Get-Service` |
+| Service dead | `fw-heartbeat-missing`; Arc Run Command `Get-Service`; `sc.exe qfailure` / `qfailureflag` |
+| Share / DFS down | `fw-share-unreachable`; heartbeat `healthOk=False shareStatus=Unreachable`; Event `FileWatcherShareUnreachable` |
+| Partial scan (some DFS folders gone) | `FileWatcherPartialScan` / reconcile `outcome=Partial` — not `FileWatcherSkippedFolder` |
 | Expired secret | Alert 2 `SharePointAuthFailure` / `AADSTS7000222` |
 | Files piling up | Alert 4 backlog; metric `filewatcher.backlog.count` |
 | Intermittent Graph errors | Alert 3 upload failures; traces `FileWatcherUploadFailure` |

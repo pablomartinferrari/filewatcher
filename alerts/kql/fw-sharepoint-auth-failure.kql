@@ -1,0 +1,13 @@
+// fw-sharepoint-auth-failure
+traces
+| where timestamp > ago(15m)
+| where message startswith "SharePointAuthFailure"
+   or customDimensions.EventName == "SharePointAuthFailure"
+   or message has "AADSTS7000222"
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+| project timestamp, instance, message, severityLevel, customDimensions

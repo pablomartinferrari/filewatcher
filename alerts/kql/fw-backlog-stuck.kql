@@ -1,0 +1,17 @@
+// fw-backlog-stuck (sev2, 45 min)
+traces
+| where timestamp > ago(45m)
+| where message startswith "FileWatcherHeartbeat"
+| extend instance = coalesce(
+    tostring(customDimensions.instance),
+    tostring(customDimensions.Instance),
+    extract(@"instance=([^\s]+)", 1, message),
+    cloud_RoleInstance,
+    "unknown")
+| extend Backlog = toint(extract(@"backlog=([0-9]+)", 1, message))
+| summarize
+    MinBacklog = min(Backlog),
+    MaxBacklog = max(Backlog),
+    LastBacklog = arg_max(timestamp, Backlog).Backlog
+    by instance
+| where LastBacklog > 20 and LastBacklog >= MinBacklog
